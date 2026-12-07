@@ -1,9 +1,11 @@
 cmake_minimum_required(VERSION 3.28)
-project(openrosetta LANGUAGES CXX C ASM)
+project(openrosetta LANGUAGES CXX C ASM OBJCXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(OPENROSETTA_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer for non-JIT checks" OFF)
@@ -35,6 +37,38 @@ if(OPENROSETTA_ASAN)
     target_link_options(openrosetta_core PUBLIC -fsanitize=address,undefined)
 endif()
 
+add_library(openrosetta_macos STATIC
+    personality-macos/src/macho_loader.cpp
+    personality-macos/src/darwin_syscalls.cpp
+    personality-macos/src/cpp_unwind_bridge.cpp
+    personality-macos/src/abi_bridge.mm
+    personality-macos/src/abi_trampolines_arm64.S
+    personality-macos/src/runtime.cpp
+)
+
+target_include_directories(openrosetta_macos PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/personality-macos/include
+)
+
+target_link_libraries(openrosetta_macos PUBLIC
+    openrosetta_core
+    "-framework CoreFoundation"
+    "-framework CoreGraphics"
+    "-framework Foundation"
+)
+
+target_compile_options(openrosetta_macos PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -Wno-unused-parameter>
+    $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter>
+)
+
+if(OPENROSETTA_ASAN)
+    target_compile_options(openrosetta_macos PRIVATE
+        $<$<OR:$<COMPILE_LANGUAGE:CXX>,$<COMPILE_LANGUAGE:OBJCXX>>:-fsanitize=address,undefined -fno-omit-frame-pointer>
+    )
+    target_link_options(openrosetta_macos PUBLIC -fsanitize=address,undefined)
+endif()
+
 enable_testing()
 
 # 1. Clean-room provenance check (ADR-002)
@@ -42,7 +76,9 @@ add_test(
     NAME test_cleanroom_provenance
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_cleanroom.py
             ${CMAKE_CURRENT_SOURCE_DIR}/core
+            ${CMAKE_CURRENT_SOURCE_DIR}/personality-macos
             ${CMAKE_CURRENT_SOURCE_DIR}/tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools
 )
 
 # 2. x86_64 Decoder unit tests
@@ -84,8 +120,26 @@ else()
     )
 endif()
 
+# 5. Thin native .app host bundle + Mach-O policy / C++ catch_bridge unwind tests
+set(HOST_APP_DIR "${CMAKE_CURRENT_BINARY_DIR}/OpenRosettaHost.app")
+file(MAKE_DIRECTORY "${HOST_APP_DIR}/Contents/MacOS")
+file(WRITE "${HOST_APP_DIR}/Contents/Info.plist"
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+"<plist version=\"1.0\"><dict>"
+"<key>CFBundleIdentifier</key><string>com.openrosetta.host</string>"
+"<key>CFBundleName</key><string>OpenRosettaHost</string>"
+"<key>CFBundlePackageType</key><string>APPL</string>"
+"<key>CFBundleVersion</key><string>1</string>"
+"</dict></plist>\n")
+
+add_executable(test_macho_and_unwind tests/test_macho_and_unwind.cpp)
+target_link_libraries(test_macho_and_unwind PRIVATE openrosetta_macos)
+target_compile_options(test_macho_and_unwind PRIVATE -Wall -Wextra -Werror)
+add_test(NAME test_macho_and_unwind COMMAND test_macho_and_unwind ${HOST_APP_DIR})
+
 if(NOT OPENROSETTA_ASAN)
-    # 5. Tier-1 MAP_JIT Baseline Compiler tests (signed ad-hoc)
+    # 6. Tier-1 MAP_JIT Baseline Compiler tests (signed ad-hoc)
     add_executable(test_tier1_jit tests/test_tier1_jit.cpp)
     target_link_libraries(test_tier1_jit PRIVATE openrosetta_core)
     target_compile_options(test_tier1_jit PRIVATE -Wall -Wextra -Werror)
@@ -94,7 +148,7 @@ if(NOT OPENROSETTA_ASAN)
     )
     add_test(NAME test_tier1_jit COMMAND test_tier1_jit)
 
-    # 6. Multi-threaded Native Apple Silicon x86-TSO Litmus Suite
+    # 7. Multi-threaded Native Apple Silicon x86-TSO Litmus Suite
     add_executable(test_tso_litmus tests/test_tso_litmus.cpp)
     target_link_libraries(test_tso_litmus PRIVATE openrosetta_core)
     target_compile_options(test_tso_litmus PRIVATE -Wall -Wextra -Werror)
@@ -102,4 +156,108 @@ if(NOT OPENROSETTA_ASAN)
         COMMAND codesign -f -s - $<TARGET_FILE:test_tso_litmus>
     )
     add_test(NAME test_tso_litmus COMMAND test_tso_litmus)
+
+    # 8. OpenRosetta native arm64 CLI runner (Personality A)
+    add_executable(openrosetta tools/openrosetta_cli.cpp)
+    target_link_libraries(openrosetta PRIVATE openrosetta_macos)
+    target_compile_options(openrosetta PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET openrosetta POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:openrosetta>
+    )
+
+    # 9. Real compiled -arch x86_64 guest artifacts + Phase 1B end-to-end suites
+    set(GUEST_LIB_X86 "${CMAKE_CURRENT_BINARY_DIR}/libguest_math_x86_64.dylib")
+    set(GUEST_CLI_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_cli_x86_64")
+    set(GUEST_CLI_LEGACY_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_cli_legacy_x86_64")
+    set(GUEST_OBJC_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_objc_x86_64")
+    set(GUEST_SPAWN_PARENT_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_spawn_parent_x86_64")
+    set(GUEST_SPAWN_CHILD_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_spawn_child_x86_64")
+    set(NATIVE_GRANDCHILD_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/native_grandchild_arm64")
+
+    add_custom_command(
+        OUTPUT ${GUEST_LIB_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -shared -install_name @loader_path/libguest_math_x86_64.dylib
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_math_lib.c
+                -o ${GUEST_LIB_X86}
+        COMMAND codesign -f -s - ${GUEST_LIB_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_math_lib.c
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_CLI_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_cli.c
+                ${GUEST_LIB_X86}
+                -o ${GUEST_CLI_X86}
+        COMMAND codesign -f -s - ${GUEST_CLI_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_cli.c ${GUEST_LIB_X86}
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_CLI_LEGACY_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -mmacosx-version-min=11.0 -Wl,-no_fixup_chains
+                -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_cli.c
+                ${GUEST_LIB_X86}
+                -o ${GUEST_CLI_LEGACY_X86}
+        COMMAND codesign -f -s - ${GUEST_CLI_LEGACY_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_cli.c ${GUEST_LIB_X86}
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_OBJC_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -fobjc-arc -Wall -Wextra -Werror
+                -framework Foundation -framework CoreGraphics
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_objc.m
+                -o ${GUEST_OBJC_X86}
+        COMMAND codesign -f -s - ${GUEST_OBJC_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_objc.m
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_SPAWN_PARENT_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_spawn_parent.c
+                -o ${GUEST_SPAWN_PARENT_X86}
+        COMMAND codesign -f -s - ${GUEST_SPAWN_PARENT_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_spawn_parent.c
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_SPAWN_CHILD_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_spawn_child.c
+                -o ${GUEST_SPAWN_CHILD_X86}
+        COMMAND codesign -f -s - ${GUEST_SPAWN_CHILD_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_spawn_child.c
+    )
+    add_custom_command(
+        OUTPUT ${NATIVE_GRANDCHILD_ARM64}
+        COMMAND /usr/bin/clang -arch arm64 -O2 -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/native_grandchild.c
+                -o ${NATIVE_GRANDCHILD_ARM64}
+        COMMAND codesign -f -s - ${NATIVE_GRANDCHILD_ARM64}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/native_grandchild.c
+    )
+    add_custom_target(phase1b_guests ALL DEPENDS
+        ${GUEST_LIB_X86} ${GUEST_CLI_X86} ${GUEST_CLI_LEGACY_X86} ${GUEST_OBJC_X86}
+        ${GUEST_SPAWN_PARENT_X86} ${GUEST_SPAWN_CHILD_X86} ${NATIVE_GRANDCHILD_ARM64}
+    )
+
+    add_executable(test_personality_macos_cli tests/test_personality_macos_cli.cpp)
+    target_compile_options(test_personality_macos_cli PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(test_personality_macos_cli openrosetta phase1b_guests)
+    add_test(NAME test_personality_macos_cli
+             COMMAND test_personality_macos_cli $<TARGET_FILE:openrosetta> ${GUEST_CLI_X86} ${GUEST_CLI_LEGACY_X86})
+
+    add_executable(test_personality_macos_objc tests/test_personality_macos_objc.mm)
+    target_link_libraries(test_personality_macos_objc PRIVATE openrosetta_macos)
+    target_compile_options(test_personality_macos_objc PRIVATE
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter>
+    )
+    add_dependencies(test_personality_macos_objc openrosetta phase1b_guests)
+    add_test(NAME test_personality_macos_objc
+             COMMAND test_personality_macos_objc $<TARGET_FILE:openrosetta> ${GUEST_OBJC_X86})
+
+    add_executable(test_personality_macos_spawn tests/test_personality_macos_spawn.cpp)
+    target_compile_options(test_personality_macos_spawn PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(test_personality_macos_spawn openrosetta phase1b_guests)
+    add_test(NAME test_personality_macos_spawn
+             COMMAND test_personality_macos_spawn $<TARGET_FILE:openrosetta>
+                     ${GUEST_SPAWN_PARENT_X86} ${GUEST_SPAWN_CHILD_X86} ${NATIVE_GRANDCHILD_ARM64})
 endif()

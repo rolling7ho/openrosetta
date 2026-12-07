@@ -22,7 +22,11 @@ PROHIBITED_PATTERNS = [
 ]
 
 PROHIBITED_RE = re.compile("|".join(PROHIBITED_PATTERNS), re.IGNORECASE)
-SPEC_REQUIRED_SUBSTRS = ("x86_decoder", "tier0_interpreter", "arm64_emitter", "ssa_ir", "tier1_compiler")
+SPEC_REQUIRED_SUBSTRS = (
+    "x86_decoder", "tier0_interpreter", "arm64_emitter", "ssa_ir", "tier1_compiler",
+    "macho_loader", "darwin_syscalls", "abi_bridge", "cpp_unwind_bridge", "runtime",
+    "gen_sdk_thunks",
+)
 
 
 def main() -> int:
@@ -39,7 +43,9 @@ def main() -> int:
             continue
         for dirpath, _, filenames in os.walk(root):
             for fname in sorted(filenames):
-                if not fname.endswith((".hpp", ".h", ".cpp", ".c", ".S")):
+                if fname == "check_cleanroom.py":
+                    continue
+                if not fname.endswith((".hpp", ".h", ".cpp", ".mm", ".c", ".S", ".py", ".inc")):
                     continue
                 path = os.path.join(dirpath, fname)
                 checked += 1

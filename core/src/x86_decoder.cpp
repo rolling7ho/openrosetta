@@ -414,6 +414,71 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         return true;
     }
 
+    // ENDBR64: F3 0F 1E FA (decode cleanly as NOP)
+    if (op2 == 0x1Eu && pfx.has_f3) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm) || modrm != 0xFAu) return false;
+        inst.op = InstOp::Nop;
+        return true;
+    }
+
+    // COMISS/COMISD (0F 2F) and UCOMISS/UCOMISD (0F 2E)
+    if (op2 == 0x2Eu || op2 == 0x2Fu) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        uint8_t w = pfx.has_66 ? 8 : 4;
+        if (op2 == 0x2Eu) inst.op = pfx.has_66 ? InstOp::Ucomisd : InstOp::Ucomiss;
+        else inst.op = pfx.has_66 ? InstOp::Comisd : InstOp::Comiss;
+        inst.op_size = w;
+        inst.op_count = 2;
+        inst.ops[0] = make_xmm((modrm >> 3) & 7u, w, pfx.rex_r);
+        return decode_modrm_rm(br, pfx, modrm, w, true, inst.ops[1]);
+    }
+
+    // CVTSI2SS/CVTSI2SD (F3/F2 0F 2A) and CVTTSS2SI/CVTTSD2SI (F3/F2 0F 2C)
+    if ((op2 == 0x2Au || op2 == 0x2Cu) && (pfx.has_f3 || pfx.has_f2)) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        uint8_t gpr_w = pfx.rex_w ? 8 : 4;
+        uint8_t fp_w = pfx.has_f3 ? 4 : 8;
+        if (op2 == 0x2Au) {
+            inst.op = pfx.has_f3 ? InstOp::Cvtsi2ss : InstOp::Cvtsi2sd;
+            inst.op_size = gpr_w;
+            inst.op_count = 2;
+            inst.ops[0] = make_xmm((modrm >> 3) & 7u, fp_w, pfx.rex_r);
+            return decode_modrm_rm(br, pfx, modrm, gpr_w, false, inst.ops[1]);
+        }
+        inst.op = pfx.has_f3 ? InstOp::Cvttss2si : InstOp::Cvttsd2si;
+        inst.op_size = gpr_w;
+        inst.op_count = 2;
+        inst.ops[0] = make_gpr((modrm >> 3) & 7u, gpr_w, pfx.rex_r, pfx.has_rex);
+        return decode_modrm_rm(br, pfx, modrm, fp_w, true, inst.ops[1]);
+    }
+
+    // CVTSS2SD (F3 0F 5A) / CVTSD2SS (F2 0F 5A)
+    if (op2 == 0x5Au && (pfx.has_f3 || pfx.has_f2)) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        uint8_t src_w = pfx.has_f3 ? 4 : 8;
+        uint8_t dst_w = pfx.has_f3 ? 8 : 4;
+        inst.op = pfx.has_f3 ? InstOp::Cvtss2sd : InstOp::Cvtsd2ss;
+        inst.op_size = src_w;
+        inst.op_count = 2;
+        inst.ops[0] = make_xmm((modrm >> 3) & 7u, dst_w, pfx.rex_r);
+        return decode_modrm_rm(br, pfx, modrm, src_w, true, inst.ops[1]);
+    }
+
+    // MOVDDUP xmm, xmm/m64: F2 0F 12 /r
+    if (op2 == 0x12u && pfx.has_f2) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        inst.op = InstOp::Movddup;
+        inst.op_size = 8;
+        inst.op_count = 2;
+        inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+        return decode_modrm_rm(br, pfx, modrm, 8, true, inst.ops[1]);
+    }
+
     // Baseline SSE/SSE2 data & arithmetic instructions
     if (op2 == 0x10u || op2 == 0x11u || op2 == 0x28u || op2 == 0x29u ||
         op2 == 0x6Fu || op2 == 0x7Fu) {
@@ -427,12 +492,15 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
             } else if (pfx.has_f2) {
                 inst.op = InstOp::MovsdScalar;
                 w = 8;
+            } else if (pfx.has_66) {
+                inst.op = InstOp::Movupd;
+                w = 16;
             } else {
                 inst.op = InstOp::Movups;
                 w = 16;
             }
         } else if (op2 == 0x28u || op2 == 0x29u) {
-            inst.op = InstOp::Movaps;
+            inst.op = pfx.has_66 ? InstOp::Movapd : InstOp::Movaps;
             w = 16;
         } else {
             if (pfx.has_f3) inst.op = InstOp::Movdqu;
@@ -451,12 +519,17 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         return true;
     }
 
-    if (op2 == 0x57u || op2 == 0x58u || op2 == 0x59u || op2 == 0x5Cu || op2 == 0xEFu) {
+    if (op2 == 0x54u || op2 == 0x56u || op2 == 0x57u || op2 == 0x58u ||
+        op2 == 0x59u || op2 == 0x5Cu || op2 == 0x5Eu || op2 == 0xEFu) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
         uint8_t w = 16;
-        if (op2 == 0x57u) {
-            inst.op = InstOp::Xorps;
+        if (op2 == 0x54u) {
+            inst.op = pfx.has_66 ? InstOp::Andpd : InstOp::Andps;
+        } else if (op2 == 0x56u) {
+            inst.op = pfx.has_66 ? InstOp::Orpd : InstOp::Orps;
+        } else if (op2 == 0x57u) {
+            inst.op = pfx.has_66 ? InstOp::Xorpd : InstOp::Xorps;
         } else if (op2 == 0xEFu) {
             if (!pfx.has_66) return false;
             inst.op = InstOp::Pxor;
@@ -470,16 +543,33 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
             else if (pfx.has_f2) { inst.op = InstOp::Mulsd; w = 8; }
             else if (pfx.has_66) { inst.op = InstOp::Mulpd; }
             else { inst.op = InstOp::Mulps; }
-        } else {
+        } else if (op2 == 0x5Cu) {
             if (pfx.has_f3) { inst.op = InstOp::Subss; w = 4; }
             else if (pfx.has_f2) { inst.op = InstOp::Subsd; w = 8; }
             else if (pfx.has_66) { inst.op = InstOp::Subpd; }
             else { inst.op = InstOp::Subps; }
+        } else {
+            if (pfx.has_f3) { inst.op = InstOp::Divss; w = 4; }
+            else if (pfx.has_f2) { inst.op = InstOp::Divsd; w = 8; }
+            else if (pfx.has_66) { inst.op = InstOp::Divpd; }
+            else { inst.op = InstOp::Divps; }
         }
         inst.op_size = w;
         inst.op_count = 2;
         inst.ops[0] = make_xmm((modrm >> 3) & 7u, w, pfx.rex_r);
         return decode_modrm_rm(br, pfx, modrm, w, true, inst.ops[1]);
+    }
+
+    // MOVQ xmm/m64, xmm: 66 0F D6
+    if (op2 == 0xD6u && pfx.has_66) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        inst.op = InstOp::MovqFromXmm;
+        inst.op_size = 8;
+        inst.op_count = 2;
+        if (!decode_modrm_rm(br, pfx, modrm, 8, true, inst.ops[0])) return false;
+        inst.ops[1] = make_xmm((modrm >> 3) & 7u, 8, pfx.rex_r);
+        return true;
     }
 
     // MOVD / MOVQ xmm <-> gpr/mem: 66 0F 6E, 66 0F 7E, F3 0F 7E
@@ -556,7 +646,7 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
 
     if (opc == 0x0Fu) {
         ok = decode_two_byte_0f(br, pfx, inst);
-    } else if ((opc & 0xC4u) == 0x00u && (opc & 0x07u) <= 5u) {
+    } else if ((opc & 0xC0u) == 0x00u && (opc & 0x07u) <= 5u) {
         // Primary ALU groups 00..3D
         const uint8_t alu_idx = (opc >> 3) & 7u;
         const uint8_t low = opc & 7u;
@@ -725,6 +815,18 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         inst.op = (opc == 0x98u) ? InstOp::CbwCwdeCdqe : InstOp::CwdCdqCqo;
         inst.op_size = reg_w;
         ok = true;
+    } else if (opc == 0xA4u || opc == 0xA5u) {
+        // MOVSB / MOVSW / MOVSD / MOVSQ
+        inst.op = InstOp::Movs;
+        inst.op_size = (opc == 0xA4u) ? 1 : reg_w;
+        inst.op_count = 0;
+        ok = true;
+    } else if (opc == 0xAAu || opc == 0xABu) {
+        // STOSB / STOSW / STOSD / STOSQ
+        inst.op = InstOp::Stos;
+        inst.op_size = (opc == 0xAAu) ? 1 : reg_w;
+        inst.op_count = 0;
+        ok = true;
     } else if (opc == 0xA8u || opc == 0xA9u) {
         // TEST rAX, imm
         uint8_t w = (opc == 0xA8u) ? 1 : reg_w;
@@ -797,6 +899,11 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         if (!br.read_imm_sext(imm_w, imm)) return std::nullopt;
         inst.ops[1] = make_imm(imm, imm_w);
         ok = true;
+    } else if (opc == 0xC9u) {
+        // LEAVE
+        inst.op = InstOp::Leave;
+        inst.op_size = 8;
+        ok = true;
     } else if (opc == 0xCCu) {
         inst.op = InstOp::Int3;
         ok = true;
@@ -831,14 +938,19 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
             if (!br.read_imm_sext(imm_w, imm)) return std::nullopt;
             inst.ops[1] = make_imm(imm, imm_w);
             ok = true;
-        } else if (sub >= 2u && sub <= 5u) {
+        } else if (sub >= 2u && sub <= 7u) {
             if (sub == 2u) inst.op = InstOp::Not;
             else if (sub == 3u) inst.op = InstOp::Neg;
             else if (sub == 4u) inst.op = InstOp::Mul;
-            else inst.op = InstOp::Imul;
+            else if (sub == 5u) inst.op = InstOp::Imul;
+            else if (sub == 6u) inst.op = InstOp::Div;
+            else inst.op = InstOp::Idiv;
             inst.op_count = 1;
             ok = decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[0]);
         }
+    } else if (opc == 0xFCu || opc == 0xFDu) {
+        inst.op = (opc == 0xFCu) ? InstOp::Cld : InstOp::Std;
+        ok = true;
     } else if (opc == 0xFEu || opc == 0xFFu) {
         // Grp4/5: INC /0, DEC /1, CALL /2, JMP /4, PUSH /6
         uint8_t modrm = 0;
@@ -961,6 +1073,8 @@ std::string_view op_name(InstOp op) {
     case InstOp::Dec: return "dec";
     case InstOp::Mul: return "mul";
     case InstOp::Imul: return "imul";
+    case InstOp::Div: return "div";
+    case InstOp::Idiv: return "idiv";
     case InstOp::Shl: return "shl";
     case InstOp::Shr: return "shr";
     case InstOp::Sar: return "sar";
@@ -982,6 +1096,11 @@ std::string_view op_name(InstOp op) {
     case InstOp::Jcc: return "jcc";
     case InstOp::Call: return "call";
     case InstOp::Ret: return "ret";
+    case InstOp::Leave: return "leave";
+    case InstOp::Cld: return "cld";
+    case InstOp::Std: return "std";
+    case InstOp::Movs: return "movs";
+    case InstOp::Stos: return "stos";
     case InstOp::Nop: return "nop";
     case InstOp::Syscall: return "syscall";
     case InstOp::Int3: return "int3";
@@ -992,6 +1111,8 @@ std::string_view op_name(InstOp op) {
     case InstOp::Pause: return "pause";
     case InstOp::Movaps: return "movaps";
     case InstOp::Movups: return "movups";
+    case InstOp::Movapd: return "movapd";
+    case InstOp::Movupd: return "movupd";
     case InstOp::Movdqa: return "movdqa";
     case InstOp::Movdqu: return "movdqu";
     case InstOp::Movss: return "movss";
@@ -1008,12 +1129,32 @@ std::string_view op_name(InstOp op) {
     case InstOp::Mulpd: return "mulpd";
     case InstOp::Mulss: return "mulss";
     case InstOp::Mulsd: return "mulsd";
+    case InstOp::Divps: return "divps";
+    case InstOp::Divpd: return "divpd";
+    case InstOp::Divss: return "divss";
+    case InstOp::Divsd: return "divsd";
     case InstOp::Xorps: return "xorps";
+    case InstOp::Xorpd: return "xorpd";
+    case InstOp::Andps: return "andps";
+    case InstOp::Andpd: return "andpd";
+    case InstOp::Orps: return "orps";
+    case InstOp::Orpd: return "orpd";
     case InstOp::Pxor: return "pxor";
+    case InstOp::Comiss: return "comiss";
+    case InstOp::Comisd: return "comisd";
+    case InstOp::Ucomiss: return "ucomiss";
+    case InstOp::Ucomisd: return "ucomisd";
+    case InstOp::Cvtsi2ss: return "cvtsi2ss";
+    case InstOp::Cvtsi2sd: return "cvtsi2sd";
+    case InstOp::Cvttss2si: return "cvttss2si";
+    case InstOp::Cvttsd2si: return "cvttsd2si";
+    case InstOp::Cvtss2sd: return "cvtss2sd";
+    case InstOp::Cvtsd2ss: return "cvtsd2ss";
     case InstOp::MovdToXmm: return "movd";
     case InstOp::MovdFromXmm: return "movd";
     case InstOp::MovqToXmm: return "movq";
     case InstOp::MovqFromXmm: return "movq";
+    case InstOp::Movddup: return "movddup";
     }
     return "unknown";
 }

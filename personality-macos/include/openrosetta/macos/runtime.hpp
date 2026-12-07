@@ -1,0 +1,75 @@
+#pragma once
+
+// Spec: ADR-003 (Dual-Tier Execution Engine) & ADR-006 (Personality A macOS Mach-O Host)
+
+#include "openrosetta/core/cpu_state.hpp"
+#include "openrosetta/core/jit_arena.hpp"
+#include "openrosetta/core/ssa_ir.hpp"
+#include "openrosetta/core/tier1_compiler.hpp"
+#include "openrosetta/macos/abi_bridge.hpp"
+#include "openrosetta/macos/darwin_syscalls.hpp"
+#include "openrosetta/macos/macho_loader.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace openrosetta::macos {
+
+struct RuntimeConfig {
+    bool tier0_only = false;
+    bool enable_tso = true;
+    size_t jit_arena_bytes = 16u * 1024u * 1024u;
+};
+
+struct RuntimeStats {
+    uint64_t tier1_entries = 0;
+    uint64_t tier0_steps = 0;
+    uint64_t syscalls = 0;
+    uint64_t thunks = 0;
+    uint64_t blocks_compiled = 0;
+    uint64_t mem_ops_elided_stack = 0;
+    uint64_t mem_ops_elided_const = 0;
+    uint64_t dead_flags_eliminated = 0;
+};
+
+class MacOSRuntime {
+public:
+    explicit MacOSRuntime(RuntimeConfig cfg = {});
+    ~MacOSRuntime();
+
+    MacOSRuntime(const MacOSRuntime&) = delete;
+    MacOSRuntime& operator=(const MacOSRuntime&) = delete;
+
+    bool load_executable(const std::string& path, LoadError& out_err, std::string& out_msg);
+
+    // Executes loaded guest initializers and main(argc, argv, envp) cleanly.
+    int run_main(int argc, char** argv, char** envp);
+
+    // Re-entrant guest call invoked from native arm64 reverse trampolines.
+    void call_guest(uint64_t guest_rip, core::CPUState& state);
+
+    const RuntimeStats& stats() const { return stats_; }
+    const LoadedProgram& program() const { return program_; }
+
+private:
+    bool execute_loop(core::CPUState& state, uint64_t stop_rip);
+
+    RuntimeConfig cfg_;
+    LoadedProgram program_;
+    core::JitArena jit_arena_;
+    core::JitArena reverse_arena_;
+    core::Tier1Compiler tier1_;
+    DarwinSyscallDispatcher syscalls_;
+    AbiBridge abi_;
+    RuntimeStats stats_{};
+
+    std::unordered_map<uint64_t, core::CompiledUnit> jit_cache_;
+    std::unordered_set<uint64_t> tier0_fallback_rips_;
+    std::vector<uint8_t> guest_stack_;
+    core::CPUState main_state_{};
+};
+
+}  // namespace openrosetta::macos

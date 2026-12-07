@@ -439,8 +439,12 @@ bool Tier1Compiler::compile_region(
             break;
 
         case InstOp::Mov: {
-            bool dummy = false;
-            load_op(inst.ops[1], kScratch0, kScratch2, dummy);
+            if (inst.ops[1].kind == OperandKind::Imm) {
+                e.mov_imm64(kScratch0, static_cast<uint64_t>(inst.ops[1].imm) & width_mask_u64(w));
+            } else {
+                bool dummy = false;
+                load_op(inst.ops[1], kScratch0, kScratch2, dummy);
+            }
             store_op(inst.ops[0], kScratch0, kScratch2, false);
             break;
         }
@@ -1329,6 +1333,8 @@ bool Tier1Compiler::compile_region(
                 bool d = false;
                 load_op(inst.ops[0], kScratch0, kScratch2, d);
                 e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
+                e.movz(false, kScratch2, static_cast<uint16_t>(ExitReason::None));
+                e.str_uoff(4, kScratch2, kCpu, static_cast<uint32_t>(kOffsetExitReason));
                 e.ret();
             }
             break;
@@ -1367,6 +1373,8 @@ bool Tier1Compiler::compile_region(
                 bool d = false;
                 load_op(inst.ops[0], kScratch0, kScratch2, d);
                 e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
+                e.movz(false, kScratch2, static_cast<uint16_t>(ExitReason::None));
+                e.str_uoff(4, kScratch2, kCpu, static_cast<uint32_t>(kOffsetExitReason));
                 e.ret();
             }
             break;
@@ -1390,6 +1398,31 @@ bool Tier1Compiler::compile_region(
             e.movz(false, kScratch2, static_cast<uint16_t>(ExitReason::Returned));
             e.str_uoff(4, kScratch2, kCpu, static_cast<uint32_t>(kOffsetExitReason));
             e.ret();
+            break;
+        }
+
+        case InstOp::Leave: {
+            e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RBP) * 8u));
+            emit_mem_load(e, 8, node.load_order, kScratch0, kScratch1);
+            e.add_imm(true, kScratch1, kScratch1, 8);
+            e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RBP) * 8u));
+            e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+            break;
+        }
+
+        case InstOp::Cld: {
+            e.ldr_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRflags));
+            e.movz(true, kScratch1, 0);
+            e.bfi(true, kScratch0, kScratch1, 10, 1);
+            e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRflags));
+            break;
+        }
+
+        case InstOp::Std: {
+            e.ldr_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRflags));
+            e.movz(true, kScratch1, 1);
+            e.bfi(true, kScratch0, kScratch1, 10, 1);
+            e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRflags));
             break;
         }
 
