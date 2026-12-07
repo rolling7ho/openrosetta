@@ -1,0 +1,52 @@
+{
+  "cat1_wow64_core": {
+    "files": [
+      "dlls/wow64/Makefile.in",
+      "dlls/wow64/file.c",
+      "dlls/wow64/process.c",
+      "dlls/wow64/registry.c",
+      "dlls/wow64/security.c",
+      "dlls/wow64/struct32.h",
+      "dlls/wow64/sync.c",
+      "dlls/wow64/syscall.c",
+      "dlls/wow64/system.c",
+      "dlls/wow64/virtual.c",
+      "dlls/wow64/wow64.spec",
+      "dlls/wow64/wow64_private.h"
+    ],
+    "ulong_to_ptr": 55,
+    "ptr_to_ulong": 62,
+    "highest_user_address_checks": 26
+  },
+  "cat2_wow64win_callbacks": {
+    "files": [
+      "dlls/wow64win/Makefile.in",
+      "dlls/wow64win/gdi.c",
+      "dlls/wow64win/syscall.c",
+      "dlls/wow64win/user.c",
+      "dlls/wow64win/wow64win.spec",
+      "dlls/wow64win/wow64win_private.h"
+    ],
+    "ulong_to_ptr": 108,
+    "ptr_to_ulong": 38,
+    "callback_thunks": 23
+  },
+  "cat3_ntdll_peb32_teb32": {
+    "ulong_to_ptr": 56,
+    "ptr_to_ulong": 59,
+    "peb32_teb32_wowoffset_refs": 51
+  },
+  "cat4_dxmt_winemetal": {
+    "wow64_unix_call_slots": 151,
+    "wow64_non_null_slots": 150,
+    "wmt_memory_pointer_uses_in_header": 86,
+    "obj_handle_t_uses_in_header": 308
+  },
+  "cat5_winevulkan": {
+    "thunk32_functions": 432,
+    "ulong_to_ptr": 2145,
+    "ptr_to_ulong": 36,
+    "vk_map_memory_thunks": 6,
+    "vk_allocation_callbacks_refs": 268
+  }
+}

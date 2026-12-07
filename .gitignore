@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Build outputs
+build/
+.build/
+target/
+*.dSYM/
+
+# Compiled spike binaries and intermediates
+feasibility/**/bin/
+*.o
+*.so
+*.dylib
+*.dll
+*.exe
+*.out
+
+# Local logs and scratch files
+*.log
+*.tmp
