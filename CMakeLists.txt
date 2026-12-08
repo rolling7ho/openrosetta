@@ -350,6 +350,8 @@ if(NOT OPENROSETTA_ASAN)
         set(GUEST_WIN64_OPS_DLL "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_ops.dll")
         set(GUEST_WIN64_CONSOLE_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_console.exe")
         set(GUEST_WIN64_D3D11_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d11.exe")
+        set(GUEST_WIN64_D3D11_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d11_bench.exe")
+        set(GUEST_ARM64_D3D11_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_arm64_d3d11_bench.exe")
 
         add_custom_command(
             OUTPUT ${XTAJIT64_DLL}
@@ -409,9 +411,33 @@ if(NOT OPENROSETTA_ASAN)
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11.c
             COMMENT "Building x86_64 PE guest_win64_d3d11.exe"
         )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_D3D11_BENCH_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11_bench.c
+                    -ld3d11 -ldxgi -lkernel32
+                    -o ${GUEST_WIN64_D3D11_BENCH_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11_bench.c
+            COMMENT "Building x86_64 PE guest_win64_d3d11_bench.exe"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_ARM64_D3D11_BENCH_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/aarch64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    -Wl,-Xlink=-filealign:65536,-Xlink=-align:65536,-Xlink=-driver
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11_bench.c
+                    -ld3d11 -ldxgi -lkernel32
+                    -o ${GUEST_ARM64_D3D11_BENCH_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11_bench.c
+            COMMENT "Building aarch64 PE guest_arm64_d3d11_bench.exe"
+        )
         add_custom_target(phase1c_wine_pe_artifacts ALL DEPENDS
             ${XTAJIT64_DLL} ${XTAJIT_DLL} ${GUEST_WIN64_OPS_DLL}
             ${GUEST_WIN64_CONSOLE_EXE} ${GUEST_WIN64_D3D11_EXE}
+            ${GUEST_WIN64_D3D11_BENCH_EXE} ${GUEST_ARM64_D3D11_BENCH_EXE}
         )
 
         add_executable(test_personality_wine_bridge tests/test_personality_wine_bridge.cpp)
@@ -434,5 +460,17 @@ if(NOT OPENROSETTA_ASAN)
             COMMAND codesign -f -s - $<TARGET_FILE:test_personality_wine_g32_wow64>
         )
         add_test(NAME test_personality_wine_g32_wow64 COMMAND test_personality_wine_g32_wow64)
+
+        add_executable(test_personality_wine_metal_g32 tests/test_personality_wine_metal_g32.mm)
+        target_link_libraries(test_personality_wine_metal_g32 PRIVATE
+            openrosetta_wine "-framework Metal" "-framework Foundation"
+        )
+        target_compile_options(test_personality_wine_metal_g32 PRIVATE
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter>
+        )
+        add_custom_command(TARGET test_personality_wine_metal_g32 POST_BUILD
+            COMMAND codesign -f -s - $<TARGET_FILE:test_personality_wine_metal_g32>
+        )
+        add_test(NAME test_personality_wine_metal_g32 COMMAND test_personality_wine_metal_g32)
     endif()
 endif()

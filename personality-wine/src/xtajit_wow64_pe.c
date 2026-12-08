@@ -40,7 +40,20 @@ typedef uint64_t unixlib_handle_t;
 typedef NTSTATUS (WINAPI *unix_wow64_disp_t)(unixlib_handle_t handle, unsigned int code, void* args);
 
 static unixlib_handle_t g_wow64_handle = 0;
-static unix_wow64_disp_t g_wow64_disp = 0;
+static __attribute__((used)) unix_wow64_disp_t g_wow64_disp = 0;
+
+static __attribute__((naked)) NTSTATUS call_wow64_unix_dispatcher(
+    unixlib_handle_t handle, unsigned int code, void* args) {
+    __asm__(
+        "adrp x16, g_wow64_disp\n\t"
+        "ldr x16, [x16, #:lo12:g_wow64_disp]\n\t"
+        "cbz x16, 1f\n\t"
+        "br x16\n\t"
+        "1:\n\t"
+        "mov w0, #-1\n\t"
+        "ret\n\t"
+    );
+}
 
 int WINAPI DllMainCRTStartup(void* inst, unsigned int reason, void* reserved) {
     (void)inst;
@@ -72,7 +85,7 @@ __declspec(dllexport) NTSTATUS WINAPI BTCpuProcessInit(void) {
         }
     }
     if (st == 0 && g_wow64_disp && g_wow64_handle) {
-        g_wow64_disp(g_wow64_handle, 0, 0);
+        call_wow64_unix_dispatcher(g_wow64_handle, 0, 0);
     }
     return st;
 }
@@ -85,7 +98,7 @@ __declspec(dllexport) void WINAPI BTCpuProcessTerm(HANDLE handle, BOOLEAN after,
 
 __declspec(dllexport) NTSTATUS WINAPI BTCpuThreadInit(void) {
     if (g_wow64_disp && g_wow64_handle) {
-        return g_wow64_disp(g_wow64_handle, 1, 0);
+        return call_wow64_unix_dispatcher(g_wow64_handle, 1, 0);
     }
     return 0;
 }
@@ -97,7 +110,7 @@ __declspec(dllexport) void WINAPI BTCpuThreadTerm(HANDLE handle, int32_t exit_co
 
 __declspec(dllexport) void WINAPI BTCpuSimulate(void) {
     if (g_wow64_disp && g_wow64_handle) {
-        g_wow64_disp(g_wow64_handle, 2, 0);
+        call_wow64_unix_dispatcher(g_wow64_handle, 2, 0);
     }
     NtTerminateProcess(NtCurrentProcess(), 0);
 }
@@ -105,7 +118,7 @@ __declspec(dllexport) void WINAPI BTCpuSimulate(void) {
 __declspec(dllexport) void WINAPI BTCpuFlushInstructionCache2(const void* addr, SIZE_T size) {
     if (g_wow64_disp && g_wow64_handle) {
         struct OpenRosettaWineDirtyArgs d = { (uint64_t)(uintptr_t)addr, (uint64_t)size };
-        g_wow64_disp(g_wow64_handle, 4, &d);
+        call_wow64_unix_dispatcher(g_wow64_handle, 4, &d);
     }
 }
 

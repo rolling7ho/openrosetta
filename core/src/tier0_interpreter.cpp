@@ -1209,32 +1209,66 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
     }
 
     case InstOp::Punpcklbw:
+    case InstOp::Punpckhbw:
     case InstOp::Punpcklwd:
-    case InstOp::Punpckldq: {
+    case InstOp::Punpckldq:
+    case InstOp::Unpcklps: {
         uint8_t a[16]{}, b[16]{}, r[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
-        const size_t elem = (inst.op == InstOp::Punpcklbw) ? 1u :
+        const size_t elem = (inst.op == InstOp::Punpcklbw || inst.op == InstOp::Punpckhbw) ? 1u :
                             (inst.op == InstOp::Punpcklwd) ? 2u : 4u;
+        const size_t base = (inst.op == InstOp::Punpckhbw) ? 8u : 0u;
         const size_t count = 8u / elem;
         for (size_t i = 0; i < count; ++i) {
-            std::memcpy(r + (i * 2u) * elem, a + i * elem, elem);
-            std::memcpy(r + (i * 2u + 1u) * elem, b + i * elem, elem);
+            std::memcpy(r + (i * 2u) * elem, a + base + i * elem, elem);
+            std::memcpy(r + (i * 2u + 1u) * elem, b + base + i * elem, elem);
         }
         if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;
         st.rip = next_rip;
         return ExitReason::None;
     }
 
-    case InstOp::Pshuflw: {
+    case InstOp::Movlhps: {
+        uint8_t a[16]{}, b[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        std::memcpy(a + 8, b, 8);
+        if (!write_xmm(st, mem, inst, inst.ops[0], a, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Packuswb: {
+        uint8_t a[16]{}, b[16]{}, dst[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        for (size_t i = 0; i < 8u; ++i) {
+            int16_t va = 0;
+            int16_t vb = 0;
+            std::memcpy(&va, a + i * 2u, 2);
+            std::memcpy(&vb, b + i * 2u, 2);
+            dst[i] = static_cast<uint8_t>(va < 0 ? 0 : (va > 255 ? 255 : va));
+            dst[8u + i] = static_cast<uint8_t>(vb < 0 ? 0 : (vb > 255 ? 255 : vb));
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pshuflw:
+    case InstOp::Pshufhw: {
         uint8_t src[16]{}, dst[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
         const uint8_t imm = static_cast<uint8_t>(inst.ops[2].imm);
-        for (int i = 0; i < 4; ++i) {
-            const uint32_t lane = (imm >> (i * 2)) & 3u;
-            std::memcpy(dst + i * 2, src + lane * 2, 2);
+        const bool hi = (inst.op == InstOp::Pshufhw);
+        const size_t shuf_off = hi ? 8u : 0u;
+        const size_t copy_off = hi ? 0u : 8u;
+        std::memcpy(dst + copy_off, src + copy_off, 8);
+        for (size_t i = 0; i < 4u; ++i) {
+            const uint32_t lane = (imm >> (i * 2u)) & 3u;
+            std::memcpy(dst + shuf_off + i * 2u, src + shuf_off + lane * 2u, 2);
         }
-        std::memcpy(dst + 8, src + 8, 8);
         if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
         st.rip = next_rip;
         return ExitReason::None;

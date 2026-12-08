@@ -154,6 +154,11 @@ enum class InstOp : uint16_t {
     Pshuflw,
     Shufps,
     Movmskps,
+    Unpcklps,
+    Movlhps,
+    Packuswb,
+    Punpckhbw,
+    Pshufhw,
 };
 
 enum class CondCode : uint8_t {

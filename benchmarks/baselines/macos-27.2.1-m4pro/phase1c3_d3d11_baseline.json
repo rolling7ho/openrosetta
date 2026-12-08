@@ -1,0 +1,38 @@
+{
+  "spec": "ADR-005 Personality B Steady-State 300-Frame D3D11 Metal Benchmark",
+  "warmup_frames": 30,
+  "timed_frames": 300,
+  "checksum": "rgba=146,126,110,255|adapter=Apple M4 Pro|fl=0x0000b000",
+  "environment": {
+    "sw_vers": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131",
+    "uname": "Darwin MacBook-Pro.local 27.2.0 Darwin Kernel Version 27.2.0: Wed Oct 14 23:44:56 PDT 2026; root:xnu-13432.41.4~25/RELEASE_ARM64_T6041 arm64",
+    "battery": "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=23134307)\t100%; discharging; (no estimate) present: true",
+    "thermal": "Note: No thermal warning level has been recorded\nNote: No performance warning level has been recorded\nNote: No CPU power status has been recorded"
+  },
+  "native_arm64_pe": {
+    "n": 300.0,
+    "min_ms": 0.219,
+    "p50_ms": 0.28795,
+    "p95_ms": 0.7695600000000005,
+    "p99_ms": 1.3107459999999984,
+    "max_ms": 2.3245,
+    "iqr_ms": 0.05662499999999998,
+    "mean_ms": 0.35339133333333334,
+    "stddev_ms": 0.2222789140780142,
+    "p50_fps": 3472.8251432540374
+  },
+  "openrosetta_x86_64_pe": {
+    "n": 300.0,
+    "min_ms": 0.2349,
+    "p50_ms": 0.26565,
+    "p95_ms": 0.40632000000000007,
+    "p99_ms": 0.7122199999999996,
+    "max_ms": 0.9025,
+    "iqr_ms": 0.02364999999999995,
+    "mean_ms": 0.288287,
+    "stddev_ms": 0.08208297578698534,
+    "p50_fps": 3764.351590438547
+  },
+  "openrosetta_vs_native_fps_pct": 108.39450404667797,
+  "p99_ratio": 0.5433699587868286
+}
