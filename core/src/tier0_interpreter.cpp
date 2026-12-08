@@ -232,6 +232,65 @@ bool write_xmm(CPUState& st, MemoryView& mem, const DecodedInst& inst,
     return false;
 }
 
+bool read_ymm(const CPUState& st, const MemoryView& mem, const DecodedInst& inst,
+              const Operand& op, uint8_t dst[32]) {
+    std::memset(dst, 0, 32);
+    if (op.kind == OperandKind::Xmm) {
+        std::memcpy(dst, st.ymm[op.reg & 15u], op.width_bytes == 32 ? 32 : 16);
+        return true;
+    }
+    if (op.kind == OperandKind::Mem) {
+        const uint64_t ea = compute_ea(st, inst, op.mem);
+        return mem.read(ea, dst, op.width_bytes);
+    }
+    return false;
+}
+
+bool write_ymm(CPUState& st, MemoryView& mem, const DecodedInst& inst,
+               const Operand& op, const uint8_t src[32], uint8_t write_bytes) {
+    if (op.kind == OperandKind::Xmm) {
+        if (write_bytes <= 16) {
+            std::memcpy(st.ymm[op.reg & 15u], src, write_bytes);
+            if (write_bytes < 16) {
+                std::memset(st.ymm[op.reg & 15u] + write_bytes, 0, 16u - write_bytes);
+            }
+            if (inst.has_vex) {
+                std::memset(st.ymm[op.reg & 15u] + 16, 0, 16);
+            }
+        } else {
+            std::memcpy(st.ymm[op.reg & 15u], src, 32);
+        }
+        return true;
+    }
+    if (op.kind == OperandKind::Mem) {
+        const uint64_t ea = compute_ea(st, inst, op.mem);
+        return mem.write(ea, src, write_bytes);
+    }
+    return false;
+}
+
+float round_f32_imm(float x, uint8_t imm8, uint32_t mxcsr) {
+    if (!std::isfinite(x)) return x;
+    const uint8_t mode = (imm8 & 4u) ? ((mxcsr >> 13) & 3u) : (imm8 & 3u);
+    float r = x;
+    if (mode == 1u) r = std::floorf(x);
+    else if (mode == 2u) r = std::ceilf(x);
+    else if (mode == 3u) r = std::truncf(x);
+    else r = std::nearbyintf(x);
+    return std::copysignf(r, x);
+}
+
+double round_f64_imm(double x, uint8_t imm8, uint32_t mxcsr) {
+    if (!std::isfinite(x)) return x;
+    const uint8_t mode = (imm8 & 4u) ? ((mxcsr >> 13) & 3u) : (imm8 & 3u);
+    double r = x;
+    if (mode == 1u) r = std::floor(x);
+    else if (mode == 2u) r = std::ceil(x);
+    else if (mode == 3u) r = std::trunc(x);
+    else r = std::nearbyint(x);
+    return std::copysign(r, x);
+}
+
 }  // namespace
 
 // --- FlatMemoryView ---
@@ -345,22 +404,36 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
 
     case InstOp::Cpuid: {
         const uint32_t leaf = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RAX)]);
+        const uint32_t subleaf = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RCX)]);
         uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
         if (leaf == 0u) {
-            eax = 1u;
+            eax = 7u;
             ebx = 0x756E6547u;  // "Genu"
             edx = 0x49656E69u;  // "ineI"
             ecx = 0x6C65746Eu;  // "ntel"
         } else if (leaf == 1u) {
-            eax = 0x000206A7u;  // Sandy Bridge family/model/stepping
+            eax = 0x000306C3u;  // Haswell family/model/stepping
             ebx = 0x00010800u;  // CLFLUSH size 64B, 1 logical processor
-            ecx = 0x00080201u;  // SSE3 | SSSE3 | SSE4.1 (no OSXSAVE/AVX)
+            ecx = 0x18981201u;  // SSE3 | SSSE3 | FMA | SSE4.1 | SSE4.2 | POPCNT | OSXSAVE | AVX
             edx = 0x078BFBFFu;  // FPU | TSC | CMOV | CX8 | SSE | SSE2 | MMX | FXSR
+        } else if (leaf == 7u && subleaf == 0u) {
+            ebx = 0x00000128u;  // BMI1 | AVX2 | BMI2
         }
         st.gpr[static_cast<uint8_t>(X86Reg::RAX)] = eax;
         st.gpr[static_cast<uint8_t>(X86Reg::RBX)] = ebx;
         st.gpr[static_cast<uint8_t>(X86Reg::RCX)] = ecx;
         st.gpr[static_cast<uint8_t>(X86Reg::RDX)] = edx;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Xgetbv: {
+        const uint32_t idx = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RCX)]);
+        if (idx != 0u) {
+            return ExitReason::Ud2;
+        }
+        st.gpr[static_cast<uint8_t>(X86Reg::RAX)] = 0x7ULL;  // x87 | SSE | AVX
+        st.gpr[static_cast<uint8_t>(X86Reg::RDX)] = 0ULL;
         st.rip = next_rip;
         return ExitReason::None;
     }
@@ -1273,18 +1346,25 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
     }
 
     case InstOp::Packuswb:
+    case InstOp::Packsswb:
     case InstOp::Packssdw: {
         uint8_t a[16]{}, b[16]{}, dst[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
-        if (inst.op == InstOp::Packuswb) {
+        if (inst.op == InstOp::Packuswb || inst.op == InstOp::Packsswb) {
+            const bool signed_sat = (inst.op == InstOp::Packsswb);
             for (size_t i = 0; i < 8u; ++i) {
                 int16_t va = 0;
                 int16_t vb = 0;
                 std::memcpy(&va, a + i * 2u, 2);
                 std::memcpy(&vb, b + i * 2u, 2);
-                dst[i] = static_cast<uint8_t>(va < 0 ? 0 : (va > 255 ? 255 : va));
-                dst[8u + i] = static_cast<uint8_t>(vb < 0 ? 0 : (vb > 255 ? 255 : vb));
+                if (signed_sat) {
+                    dst[i] = static_cast<uint8_t>(static_cast<int8_t>(va < -128 ? -128 : (va > 127 ? 127 : va)));
+                    dst[8u + i] = static_cast<uint8_t>(static_cast<int8_t>(vb < -128 ? -128 : (vb > 127 ? 127 : vb)));
+                } else {
+                    dst[i] = static_cast<uint8_t>(va < 0 ? 0 : (va > 255 ? 255 : va));
+                    dst[8u + i] = static_cast<uint8_t>(vb < 0 ? 0 : (vb > 255 ? 255 : vb));
+                }
             }
         } else {
             for (size_t i = 0; i < 4u; ++i) {
@@ -1360,14 +1440,65 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
 
     case InstOp::Unpcklpd:
     case InstOp::Punpcklqdq:
+    case InstOp::Punpckhqdq:
     case InstOp::Unpckhpd: {
         uint8_t a[16]{}, b[16]{}, r[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
-        const size_t off = (inst.op == InstOp::Unpckhpd) ? 8u : 0u;
+        const size_t off = (inst.op == InstOp::Unpckhpd || inst.op == InstOp::Punpckhqdq) ? 8u : 0u;
         std::memcpy(r + 0, a + off, 8);
         std::memcpy(r + 8, b + off, 8);
         if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Psllw:
+    case InstOp::Psrlw:
+    case InstOp::Psraw: {
+        uint8_t a[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        const uint64_t sh = static_cast<uint64_t>(inst.ops[1].imm) & 0xFFu;
+        for (int i = 0; i < 8; ++i) {
+            uint16_t v = 0;
+            std::memcpy(&v, a + i * 2, 2);
+            uint16_t r = 0;
+            if (inst.op == InstOp::Psllw) {
+                r = (sh >= 16u) ? 0u : static_cast<uint16_t>(v << sh);
+            } else if (inst.op == InstOp::Psrlw) {
+                r = (sh >= 16u) ? 0u : static_cast<uint16_t>(v >> sh);
+            } else {
+                const int16_t sv = static_cast<int16_t>(v);
+                r = static_cast<uint16_t>((sh >= 16u) ? ((sv < 0) ? -1 : 0) : (sv >> sh));
+            }
+            std::memcpy(a + i * 2, &r, 2);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], a, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pslld:
+    case InstOp::Psrld:
+    case InstOp::Psrad: {
+        uint8_t a[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        const uint64_t sh = static_cast<uint64_t>(inst.ops[1].imm) & 0xFFu;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t v = 0;
+            std::memcpy(&v, a + i * 4, 4);
+            uint32_t r = 0;
+            if (inst.op == InstOp::Pslld) {
+                r = (sh >= 32u) ? 0u : static_cast<uint32_t>(v << sh);
+            } else if (inst.op == InstOp::Psrld) {
+                r = (sh >= 32u) ? 0u : static_cast<uint32_t>(v >> sh);
+            } else {
+                const int32_t sv = static_cast<int32_t>(v);
+                r = static_cast<uint32_t>((sh >= 32u) ? ((sv < 0) ? -1 : 0) : (sv >> sh));
+            }
+            std::memcpy(a + i * 4, &r, 4);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], a, 16)) return ExitReason::MemoryFault;
         st.rip = next_rip;
         return ExitReason::None;
     }
@@ -1558,6 +1689,1051 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
         } else {
             if (!write_operand(st, mem, inst, inst.ops[0], val)) return ExitReason::MemoryFault;
         }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    // --- SSSE3 / SSE4.1 / SSE4.2 ---
+    case InstOp::Pshufb: {
+        uint8_t a[16]{}, b[16]{}, r[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < 16; ++i) {
+            r[i] = (b[i] & 0x80u) ? 0u : a[b[i] & 0x0Fu];
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pmulld:
+    case InstOp::Pminsd:
+    case InstOp::Pmaxsd:
+    case InstOp::Pminud:
+    case InstOp::Pmaxud: {
+        uint8_t a[16]{}, b[16]{}, r[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t ua = 0, ub = 0, ur = 0;
+            std::memcpy(&ua, a + i * 4, 4);
+            std::memcpy(&ub, b + i * 4, 4);
+            const int32_t sa = static_cast<int32_t>(ua);
+            const int32_t sb = static_cast<int32_t>(ub);
+            if (inst.op == InstOp::Pmulld) ur = static_cast<uint32_t>(sa * sb);
+            else if (inst.op == InstOp::Pminsd) ur = static_cast<uint32_t>(sa < sb ? sa : sb);
+            else if (inst.op == InstOp::Pmaxsd) ur = static_cast<uint32_t>(sa > sb ? sa : sb);
+            else if (inst.op == InstOp::Pminud) ur = (ua < ub) ? ua : ub;
+            else ur = (ua > ub) ? ua : ub;
+            std::memcpy(r + i * 4, &ur, 4);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pcmpeqq: {
+        uint8_t a[16]{}, b[16]{}, r[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < 2; ++i) {
+            uint64_t va = 0, vb = 0;
+            std::memcpy(&va, a + i * 8, 8);
+            std::memcpy(&vb, b + i * 8, 8);
+            const uint64_t vr = (va == vb) ? ~0ULL : 0ULL;
+            std::memcpy(r + i * 8, &vr, 8);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pmovsxbd:
+    case InstOp::Pmovzxbd:
+    case InstOp::Pmovsxwd:
+    case InstOp::Pmovzxwd: {
+        uint8_t src[16]{}, dst[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const bool is_word = (inst.op == InstOp::Pmovsxwd || inst.op == InstOp::Pmovzxwd);
+        const bool is_signed = (inst.op == InstOp::Pmovsxbd || inst.op == InstOp::Pmovsxwd);
+        for (int i = 0; i < 4; ++i) {
+            uint32_t out = 0;
+            if (is_word) {
+                uint16_t v16 = 0;
+                std::memcpy(&v16, src + i * 2, 2);
+                out = is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(v16))) : v16;
+            } else {
+                uint8_t v8 = src[i];
+                out = is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(v8))) : v8;
+            }
+            std::memcpy(dst + i * 4, &out, 4);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Ptest:
+    case InstOp::Vptest: {
+        uint8_t a[32]{}, b[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        const uint8_t bytes_n = (inst.op_size == 32) ? 32u : 16u;
+        uint8_t and_nz = 0, andn_nz = 0;
+        for (uint8_t i = 0; i < bytes_n; ++i) {
+            and_nz |= static_cast<uint8_t>(a[i] & b[i]);
+            andn_nz |= static_cast<uint8_t>(~a[i] & b[i]);
+        }
+        st.rflags &= ~rflags::ARITH_MASK;
+        if (and_nz == 0) st.rflags |= rflags::ZF;
+        if (andn_nz == 0) st.rflags |= rflags::CF;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Crc32: {
+        uint64_t dst_v = 0, src_v = 0;
+        if (!read_operand(st, mem, inst, inst.ops[0], dst_v)) return ExitReason::MemoryFault;
+        if (!read_operand(st, mem, inst, inst.ops[1], src_v)) return ExitReason::MemoryFault;
+        uint32_t crc = static_cast<uint32_t>(dst_v);
+        for (uint8_t i = 0; i < inst.op_size; ++i) {
+            crc ^= static_cast<uint32_t>((src_v >> (i * 8u)) & 0xFFu);
+            for (int bit = 0; bit < 8; ++bit) {
+                crc = (crc & 1u) ? ((crc >> 1) ^ 0x82F63B78u) : (crc >> 1);
+            }
+        }
+        if (!write_operand(st, mem, inst, inst.ops[0], static_cast<uint64_t>(crc))) {
+            return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Palignr: {
+        uint8_t a[16]{}, b[16]{}, cat[32]{}, dst[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        std::memcpy(cat, b, 16);
+        std::memcpy(cat + 16, a, 16);
+        const uint8_t shift = static_cast<uint8_t>(inst.ops[2].imm);
+        for (int i = 0; i < 16; ++i) {
+            const int idx = i + static_cast<int>(shift);
+            dst[i] = (idx < 32) ? cat[idx] : 0u;
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Roundps:
+    case InstOp::Roundpd:
+    case InstOp::Roundss:
+    case InstOp::Roundsd: {
+        uint8_t dst[16]{}, src[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], dst)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const uint8_t imm8 = static_cast<uint8_t>(inst.ops[2].imm);
+        if (inst.op == InstOp::Roundps || inst.op == InstOp::Roundss) {
+            const int lanes = (inst.op == InstOp::Roundps) ? 4 : 1;
+            for (int i = 0; i < lanes; ++i) {
+                float f = 0.0f;
+                std::memcpy(&f, src + i * 4, 4);
+                f = round_f32_imm(f, imm8, st.mxcsr);
+                std::memcpy(dst + i * 4, &f, 4);
+            }
+        } else {
+            const int lanes = (inst.op == InstOp::Roundpd) ? 2 : 1;
+            for (int i = 0; i < lanes; ++i) {
+                double d = 0.0;
+                std::memcpy(&d, src + i * 8, 8);
+                d = round_f64_imm(d, imm8, st.mxcsr);
+                std::memcpy(dst + i * 8, &d, 8);
+            }
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pextrb:
+    case InstOp::Pextrw:
+    case InstOp::Pextrd: {
+        uint8_t src[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const uint8_t count = static_cast<uint8_t>(inst.ops[2].imm);
+        uint64_t val = 0;
+        if (inst.op == InstOp::Pextrb) {
+            val = src[count & 15u];
+        } else if (inst.op == InstOp::Pextrw) {
+            uint16_t v16 = 0;
+            std::memcpy(&v16, src + (count & 7u) * 2u, 2);
+            val = v16;
+        } else {
+            uint32_t v32 = 0;
+            std::memcpy(&v32, src + (count & 3u) * 4u, 4);
+            val = v32;
+        }
+        if (!write_operand(st, mem, inst, inst.ops[0], val)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pinsrb:
+    case InstOp::Pinsrd:
+    case InstOp::Pinsrq: {
+        uint8_t dst[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], dst)) return ExitReason::MemoryFault;
+        uint64_t val = 0;
+        if (!read_operand(st, mem, inst, inst.ops[1], val)) return ExitReason::MemoryFault;
+        const uint8_t count = static_cast<uint8_t>(inst.ops[2].imm);
+        if (inst.op == InstOp::Pinsrb) {
+            dst[count & 15u] = static_cast<uint8_t>(val);
+        } else if (inst.op == InstOp::Pinsrd) {
+            const uint32_t v32 = static_cast<uint32_t>(val);
+            std::memcpy(dst + (count & 3u) * 4u, &v32, 4);
+        } else {
+            std::memcpy(dst + (count & 1u) * 8u, &val, 8);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Insertps: {
+        uint8_t dst[16]{}, src[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], dst)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const uint8_t imm8 = static_cast<uint8_t>(inst.ops[2].imm);
+        const uint8_t count_s = (inst.ops[1].kind == OperandKind::Mem) ? 0u : ((imm8 >> 6) & 3u);
+        const uint8_t count_d = (imm8 >> 4) & 3u;
+        uint32_t elem = 0;
+        std::memcpy(&elem, src + count_s * 4u, 4);
+        std::memcpy(dst + count_d * 4u, &elem, 4);
+        for (uint8_t i = 0; i < 4u; ++i) {
+            if ((imm8 & (1u << i)) != 0u) {
+                std::memset(dst + i * 4u, 0, 4);
+            }
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    // --- AVX / AVX2 ---
+    case InstOp::Vzeroupper:
+        for (int i = 0; i < 16; ++i) {
+            std::memset(st.ymm[i] + 16, 0, 16);
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+
+    case InstOp::Vzeroall:
+        std::memset(st.ymm, 0, sizeof(st.ymm));
+        st.rip = next_rip;
+        return ExitReason::None;
+
+    case InstOp::Vmovaps:
+    case InstOp::Vmovups:
+    case InstOp::Vmovapd:
+    case InstOp::Vmovupd:
+    case InstOp::Vmovdqa:
+    case InstOp::Vmovdqu: {
+        uint8_t buf[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], buf)) return ExitReason::MemoryFault;
+        if (!write_ymm(st, mem, inst, inst.ops[0], buf, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vmovss:
+    case InstOp::Vmovsd: {
+        const uint8_t sw = (inst.op == InstOp::Vmovss) ? 4u : 8u;
+        if (inst.op_count == 2) {
+            uint8_t buf[32]{};
+            if (!read_ymm(st, mem, inst, inst.ops[1], buf)) return ExitReason::MemoryFault;
+            if (inst.ops[0].kind == OperandKind::Xmm) {
+                if (!write_ymm(st, mem, inst, inst.ops[0], buf, sw)) return ExitReason::MemoryFault;
+            } else {
+                const uint64_t ea = compute_ea(st, inst, inst.ops[0].mem);
+                if (!mem.write(ea, buf, sw)) return ExitReason::MemoryFault;
+            }
+        } else {
+            uint8_t v1[32]{}, v2[32]{};
+            if (!read_ymm(st, mem, inst, inst.ops[1], v1)) return ExitReason::MemoryFault;
+            if (!read_ymm(st, mem, inst, inst.ops[2], v2)) return ExitReason::MemoryFault;
+            std::memcpy(v1, v2, sw);
+            if (!write_ymm(st, mem, inst, inst.ops[0], v1, 16u)) return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vmovd:
+    case InstOp::Vmovq: {
+        const uint8_t sw = (inst.op == InstOp::Vmovq) ? 8u : 4u;
+        if (inst.ops[0].kind == OperandKind::Xmm) {
+            uint8_t buf[32]{};
+            if (inst.ops[1].kind == OperandKind::Xmm || inst.ops[1].kind == OperandKind::Mem) {
+                if (!read_ymm(st, mem, inst, inst.ops[1], buf)) return ExitReason::MemoryFault;
+            } else {
+                uint64_t v = 0;
+                if (!read_operand(st, mem, inst, inst.ops[1], v)) return ExitReason::MemoryFault;
+                std::memcpy(buf, &v, sw);
+            }
+            if (!write_ymm(st, mem, inst, inst.ops[0], buf, sw)) return ExitReason::MemoryFault;
+        } else {
+            uint64_t v = 0;
+            std::memcpy(&v, st.ymm[inst.ops[1].reg & 15u], sw);
+            if (!write_operand(st, mem, inst, inst.ops[0], v)) return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vbroadcastss:
+    case InstOp::Vbroadcastsd:
+    case InstOp::Vpbroadcastb:
+    case InstOp::Vpbroadcastd:
+    case InstOp::Vpbroadcastq: {
+        uint8_t src[32]{}, dst[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const size_t elem = (inst.op == InstOp::Vpbroadcastb) ? 1u :
+                            ((inst.op == InstOp::Vbroadcastsd || inst.op == InstOp::Vpbroadcastq) ? 8u : 4u);
+        for (size_t off = 0; off < inst.op_size; off += elem) {
+            std::memcpy(dst + off, src, elem);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], dst, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vaddps:
+    case InstOp::Vsubps:
+    case InstOp::Vmulps:
+    case InstOp::Vdivps:
+    case InstOp::Vminps:
+    case InstOp::Vmaxps:
+    case InstOp::Vaddss:
+    case InstOp::Vsubss:
+    case InstOp::Vmulss:
+    case InstOp::Vdivss: {
+        uint8_t a[32]{}, b[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const bool scalar = (inst.op == InstOp::Vaddss || inst.op == InstOp::Vsubss ||
+                             inst.op == InstOp::Vmulss || inst.op == InstOp::Vdivss);
+        const int lanes = scalar ? 1 : (inst.op_size == 32 ? 8 : 4);
+        for (int i = 0; i < lanes; ++i) {
+            float fa = 0.0f, fb = 0.0f, fr = 0.0f;
+            std::memcpy(&fa, a + i * 4, 4);
+            std::memcpy(&fb, b + i * 4, 4);
+            if (inst.op == InstOp::Vaddps || inst.op == InstOp::Vaddss) fr = fa + fb;
+            else if (inst.op == InstOp::Vsubps || inst.op == InstOp::Vsubss) fr = fa - fb;
+            else if (inst.op == InstOp::Vmulps || inst.op == InstOp::Vmulss) fr = fa * fb;
+            else if (inst.op == InstOp::Vdivps || inst.op == InstOp::Vdivss) fr = fa / fb;
+            else if (inst.op == InstOp::Vminps) fr = (fa < fb) ? fa : fb;
+            else fr = (fa > fb) ? fa : fb;
+            std::memcpy(a + i * 4, &fr, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], a, scalar ? 16u : inst.op_size)) {
+            return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vaddpd:
+    case InstOp::Vsubpd:
+    case InstOp::Vmulpd:
+    case InstOp::Vdivpd:
+    case InstOp::Vminpd:
+    case InstOp::Vmaxpd:
+    case InstOp::Vaddsd:
+    case InstOp::Vsubsd:
+    case InstOp::Vmulsd:
+    case InstOp::Vdivsd: {
+        uint8_t a[32]{}, b[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const bool scalar = (inst.op == InstOp::Vaddsd || inst.op == InstOp::Vsubsd ||
+                             inst.op == InstOp::Vmulsd || inst.op == InstOp::Vdivsd);
+        const int lanes = scalar ? 1 : (inst.op_size == 32 ? 4 : 2);
+        for (int i = 0; i < lanes; ++i) {
+            double da = 0.0, db = 0.0, dr = 0.0;
+            std::memcpy(&da, a + i * 8, 8);
+            std::memcpy(&db, b + i * 8, 8);
+            if (inst.op == InstOp::Vaddpd || inst.op == InstOp::Vaddsd) dr = da + db;
+            else if (inst.op == InstOp::Vsubpd || inst.op == InstOp::Vsubsd) dr = da - db;
+            else if (inst.op == InstOp::Vmulpd || inst.op == InstOp::Vmulsd) dr = da * db;
+            else if (inst.op == InstOp::Vdivpd || inst.op == InstOp::Vdivsd) dr = da / db;
+            else if (inst.op == InstOp::Vminpd) dr = (da < db) ? da : db;
+            else dr = (da > db) ? da : db;
+            std::memcpy(a + i * 8, &dr, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], a, scalar ? 16u : inst.op_size)) {
+            return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vsqrtps:
+    case InstOp::Vsqrtpd:
+    case InstOp::Vsqrtss:
+    case InstOp::Vsqrtsd: {
+        uint8_t a[32]{}, b[32]{};
+        if (inst.op == InstOp::Vsqrtps || inst.op == InstOp::Vsqrtpd) {
+            if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+            if (inst.op == InstOp::Vsqrtps) {
+                for (int i = 0; i < (inst.op_size == 32 ? 8 : 4); ++i) {
+                    float f = 0.0f;
+                    std::memcpy(&f, a + i * 4, 4);
+                    f = std::sqrtf(f);
+                    std::memcpy(a + i * 4, &f, 4);
+                }
+            } else {
+                for (int i = 0; i < (inst.op_size == 32 ? 4 : 2); ++i) {
+                    double d = 0.0;
+                    std::memcpy(&d, a + i * 8, 8);
+                    d = std::sqrt(d);
+                    std::memcpy(a + i * 8, &d, 8);
+                }
+            }
+            if (!write_ymm(st, mem, inst, inst.ops[0], a, inst.op_size)) return ExitReason::MemoryFault;
+        } else {
+            if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+            if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+            if (inst.op == InstOp::Vsqrtss) {
+                float f = 0.0f;
+                std::memcpy(&f, b, 4);
+                f = std::sqrtf(f);
+                std::memcpy(a, &f, 4);
+            } else {
+                double d = 0.0;
+                std::memcpy(&d, b, 8);
+                d = std::sqrt(d);
+                std::memcpy(a, &d, 8);
+            }
+            if (!write_ymm(st, mem, inst, inst.ops[0], a, 16u)) return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vxorps:
+    case InstOp::Vxorpd:
+    case InstOp::Vpxor:
+    case InstOp::Vandps:
+    case InstOp::Vandpd:
+    case InstOp::Vpand:
+    case InstOp::Vandnps:
+    case InstOp::Vandnpd:
+    case InstOp::Vpandn:
+    case InstOp::Vorps:
+    case InstOp::Vorpd:
+    case InstOp::Vpor: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const bool is_xor = (inst.op == InstOp::Vxorps || inst.op == InstOp::Vxorpd || inst.op == InstOp::Vpxor);
+        const bool is_and = (inst.op == InstOp::Vandps || inst.op == InstOp::Vandpd || inst.op == InstOp::Vpand);
+        const bool is_andn = (inst.op == InstOp::Vandnps || inst.op == InstOp::Vandnpd || inst.op == InstOp::Vpandn);
+        for (uint8_t i = 0; i < inst.op_size; ++i) {
+            if (is_xor) r[i] = a[i] ^ b[i];
+            else if (is_and) r[i] = a[i] & b[i];
+            else if (is_andn) r[i] = static_cast<uint8_t>(~a[i] & b[i]);
+            else r[i] = a[i] | b[i];
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vshufps: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const uint8_t imm8 = static_cast<uint8_t>(inst.ops[3].imm);
+        const int lanes_blocks = (inst.op_size == 32) ? 2 : 1;
+        for (int blk = 0; blk < lanes_blocks; ++blk) {
+            const uint8_t* sa = a + blk * 16;
+            const uint8_t* sb = b + blk * 16;
+            uint8_t* dr = r + blk * 16;
+            std::memcpy(dr + 0, sa + ((imm8 >> 0) & 3u) * 4u, 4);
+            std::memcpy(dr + 4, sa + ((imm8 >> 2) & 3u) * 4u, 4);
+            std::memcpy(dr + 8, sb + ((imm8 >> 4) & 3u) * 4u, 4);
+            std::memcpy(dr + 12, sb + ((imm8 >> 6) & 3u) * 4u, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vperm2f128:
+    case InstOp::Vperm2i128: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const uint8_t imm8 = static_cast<uint8_t>(inst.ops[3].imm);
+        for (int half = 0; half < 2; ++half) {
+            const uint8_t sel = (imm8 >> (half * 4)) & 0xFu;
+            if ((sel & 8u) != 0u) {
+                std::memset(r + half * 16, 0, 16);
+            } else {
+                const uint8_t* src = ((sel & 2u) != 0u) ? b : a;
+                std::memcpy(r + half * 16, src + (sel & 1u) * 16, 16);
+            }
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, 32u)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vinsertf128: {
+        uint8_t a[32]{}, b[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const size_t half_off = (static_cast<uint8_t>(inst.ops[3].imm) & 1u) ? 16u : 0u;
+        std::memcpy(a + half_off, b, 16u);
+        if (!write_ymm(st, mem, inst, inst.ops[0], a, 32u)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vcvtdq2pd: {
+        uint8_t src[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const int lanes = (inst.op_size == 32u) ? 4 : 2;
+        for (int i = 0; i < lanes; ++i) {
+            int32_t sv = 0;
+            std::memcpy(&sv, src + i * 4, 4);
+            const double d = static_cast<double>(sv);
+            std::memcpy(r + i * 8, &d, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpermd: {
+        uint8_t idx_v[32]{}, src[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], idx_v)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], src)) return ExitReason::MemoryFault;
+        for (int i = 0; i < 8; ++i) {
+            uint32_t lane = 0;
+            std::memcpy(&lane, idx_v + i * 4, 4);
+            std::memcpy(r + i * 4, src + (lane & 7u) * 4u, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, 32u)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpermq: {
+        uint8_t src[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const uint8_t imm8 = static_cast<uint8_t>(inst.ops[2].imm);
+        for (int i = 0; i < 4; ++i) {
+            const uint8_t lane = (imm8 >> (i * 2)) & 3u;
+            std::memcpy(r + i * 8, src + lane * 8u, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, 32u)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpaddb:
+    case InstOp::Vpsubb: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        for (uint8_t i = 0; i < inst.op_size; ++i) {
+            r[i] = (inst.op == InstOp::Vpaddb) ? static_cast<uint8_t>(a[i] + b[i])
+                                               : static_cast<uint8_t>(a[i] - b[i]);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpaddw:
+    case InstOp::Vpsubw: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < (inst.op_size == 32 ? 16 : 8); ++i) {
+            uint16_t va = 0, vb = 0;
+            std::memcpy(&va, a + i * 2, 2);
+            std::memcpy(&vb, b + i * 2, 2);
+            const uint16_t vr = (inst.op == InstOp::Vpaddw) ? static_cast<uint16_t>(va + vb)
+                                                            : static_cast<uint16_t>(va - vb);
+            std::memcpy(r + i * 2, &vr, 2);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpaddd:
+    case InstOp::Vpsubd:
+    case InstOp::Vpmulld:
+    case InstOp::Vpcmpeqd:
+    case InstOp::Vpcmpgtd: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < (inst.op_size == 32 ? 8 : 4); ++i) {
+            uint32_t va = 0, vb = 0, vr = 0;
+            std::memcpy(&va, a + i * 4, 4);
+            std::memcpy(&vb, b + i * 4, 4);
+            if (inst.op == InstOp::Vpaddd) vr = va + vb;
+            else if (inst.op == InstOp::Vpsubd) vr = va - vb;
+            else if (inst.op == InstOp::Vpmulld) vr = static_cast<uint32_t>(static_cast<int32_t>(va) * static_cast<int32_t>(vb));
+            else if (inst.op == InstOp::Vpcmpeqd) vr = (va == vb) ? 0xFFFFFFFFu : 0u;
+            else vr = (static_cast<int32_t>(va) > static_cast<int32_t>(vb)) ? 0xFFFFFFFFu : 0u;
+            std::memcpy(r + i * 4, &vr, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpaddq:
+    case InstOp::Vpsubq:
+    case InstOp::Vpcmpeqq: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < (inst.op_size == 32 ? 4 : 2); ++i) {
+            uint64_t va = 0, vb = 0, vr = 0;
+            std::memcpy(&va, a + i * 8, 8);
+            std::memcpy(&vb, b + i * 8, 8);
+            if (inst.op == InstOp::Vpaddq) vr = va + vb;
+            else if (inst.op == InstOp::Vpsubq) vr = va - vb;
+            else vr = (va == vb) ? ~0ULL : 0ULL;
+            std::memcpy(r + i * 8, &vr, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpcmpeqb:
+    case InstOp::Vpcmpeqw: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        if (inst.op == InstOp::Vpcmpeqb) {
+            for (uint8_t i = 0; i < inst.op_size; ++i) r[i] = (a[i] == b[i]) ? 0xFFu : 0u;
+        } else {
+            for (int i = 0; i < (inst.op_size == 32 ? 16 : 8); ++i) {
+                uint16_t va = 0, vb = 0;
+                std::memcpy(&va, a + i * 2, 2);
+                std::memcpy(&vb, b + i * 2, 2);
+                const uint16_t vr = (va == vb) ? 0xFFFFu : 0u;
+                std::memcpy(r + i * 2, &vr, 2);
+            }
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpmovmskb: {
+        uint8_t src[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        uint32_t mask = 0;
+        for (uint8_t i = 0; i < inst.op_size; ++i) {
+            if ((src[i] & 0x80u) != 0u) mask |= (1u << i);
+        }
+        if (!write_operand(st, mem, inst, inst.ops[0], static_cast<uint64_t>(mask))) {
+            return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpshufb: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        for (int blk = 0; blk < (inst.op_size == 32 ? 2 : 1); ++blk) {
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t ctrl = b[blk * 16 + i];
+                r[blk * 16 + i] = (ctrl & 0x80u) ? 0u : a[blk * 16 + (ctrl & 0x0Fu)];
+            }
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpshufd: {
+        uint8_t a[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        const uint8_t imm8 = static_cast<uint8_t>(inst.ops[2].imm);
+        for (int blk = 0; blk < (inst.op_size == 32 ? 2 : 1); ++blk) {
+            for (int i = 0; i < 4; ++i) {
+                const uint8_t sel = (imm8 >> (i * 2)) & 3u;
+                std::memcpy(r + blk * 16 + i * 4, a + blk * 16 + sel * 4u, 4);
+            }
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpunpcklbw:
+    case InstOp::Vpunpcklwd:
+    case InstOp::Vpunpckldq:
+    case InstOp::Vpunpcklqdq:
+    case InstOp::Vpunpckhbw:
+    case InstOp::Vpunpckhwd:
+    case InstOp::Vpunpckhdq:
+    case InstOp::Vpunpckhqdq: {
+        uint8_t a[32]{}, b[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        const bool hi = (inst.op == InstOp::Vpunpckhbw || inst.op == InstOp::Vpunpckhwd ||
+                         inst.op == InstOp::Vpunpckhdq || inst.op == InstOp::Vpunpckhqdq);
+        const size_t elem = (inst.op == InstOp::Vpunpcklbw || inst.op == InstOp::Vpunpckhbw) ? 1u :
+                            (inst.op == InstOp::Vpunpcklwd || inst.op == InstOp::Vpunpckhwd) ? 2u :
+                            (inst.op == InstOp::Vpunpckldq || inst.op == InstOp::Vpunpckhdq) ? 4u : 8u;
+        const size_t half = hi ? 8u : 0u;
+        const size_t count = 8u / elem;
+        for (int blk = 0; blk < (inst.op_size == 32 ? 2 : 1); ++blk) {
+            for (size_t i = 0; i < count; ++i) {
+                std::memcpy(r + blk * 16 + (i * 2u) * elem, a + blk * 16 + half + i * elem, elem);
+                std::memcpy(r + blk * 16 + (i * 2u + 1u) * elem, b + blk * 16 + half + i * elem, elem);
+            }
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpslld:
+    case InstOp::Vpsrld:
+    case InstOp::Vpsrad: {
+        uint8_t a[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        const uint8_t sh = static_cast<uint8_t>(inst.ops[2].imm);
+        for (int i = 0; i < (inst.op_size == 32 ? 8 : 4); ++i) {
+            uint32_t v = 0, out = 0;
+            std::memcpy(&v, a + i * 4, 4);
+            if (inst.op == InstOp::Vpslld) out = (sh >= 32u) ? 0u : (v << sh);
+            else if (inst.op == InstOp::Vpsrld) out = (sh >= 32u) ? 0u : (v >> sh);
+            else {
+                const int32_t sv = static_cast<int32_t>(v);
+                out = static_cast<uint32_t>((sh >= 32u) ? (sv < 0 ? -1 : 0) : (sv >> sh));
+            }
+            std::memcpy(r + i * 4, &out, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vpsllq:
+    case InstOp::Vpsrlq: {
+        uint8_t a[32]{}, r[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        const uint8_t sh = static_cast<uint8_t>(inst.ops[2].imm);
+        for (int i = 0; i < (inst.op_size == 32 ? 4 : 2); ++i) {
+            uint64_t v = 0, out = 0;
+            std::memcpy(&v, a + i * 8, 8);
+            if (sh < 64u) out = (inst.op == InstOp::Vpsllq) ? (v << sh) : (v >> sh);
+            std::memcpy(r + i * 8, &out, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], r, inst.op_size)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vcvtsi2ss:
+    case InstOp::Vcvtsi2sd: {
+        uint8_t a[32]{};
+        uint64_t g = 0;
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_operand(st, mem, inst, inst.ops[2], g)) return ExitReason::MemoryFault;
+        const int64_t sv = (inst.op_size == 8) ? static_cast<int64_t>(g) : static_cast<int32_t>(g);
+        if (inst.op == InstOp::Vcvtsi2ss) {
+            const float f = static_cast<float>(sv);
+            std::memcpy(a, &f, 4);
+        } else {
+            const double d = static_cast<double>(sv);
+            std::memcpy(a, &d, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], a, 16u)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vcvttss2si:
+    case InstOp::Vcvttsd2si: {
+        uint8_t src[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        int64_t sv = 0;
+        if (inst.op == InstOp::Vcvttss2si) {
+            float f = 0.0f;
+            std::memcpy(&f, src, 4);
+            sv = (inst.op_size == 8) ? static_cast<int64_t>(f) : static_cast<int32_t>(f);
+        } else {
+            double d = 0.0;
+            std::memcpy(&d, src, 8);
+            sv = (inst.op_size == 8) ? static_cast<int64_t>(d) : static_cast<int32_t>(d);
+        }
+        if (!write_operand(st, mem, inst, inst.ops[0], static_cast<uint64_t>(sv))) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vcvtss2sd:
+    case InstOp::Vcvtsd2ss: {
+        uint8_t a[32]{}, b[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[1], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], b)) return ExitReason::MemoryFault;
+        if (inst.op == InstOp::Vcvtss2sd) {
+            float f = 0.0f;
+            std::memcpy(&f, b, 4);
+            const double d = static_cast<double>(f);
+            std::memcpy(a, &d, 8);
+        } else {
+            double d = 0.0;
+            std::memcpy(&d, b, 8);
+            const float f = static_cast<float>(d);
+            std::memcpy(a, &f, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], a, 16u)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vucomiss:
+    case InstOp::Vucomisd: {
+        uint8_t a[32]{}, b[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        st.rflags &= ~rflags::ARITH_MASK;
+        if (inst.op == InstOp::Vucomiss) {
+            float fa = 0.0f, fb = 0.0f;
+            std::memcpy(&fa, a, 4);
+            std::memcpy(&fb, b, 4);
+            if (std::isnan(fa) || std::isnan(fb)) st.rflags |= (rflags::ZF | rflags::PF | rflags::CF);
+            else if (fa < fb) st.rflags |= rflags::CF;
+            else if (fa == fb) st.rflags |= rflags::ZF;
+        } else {
+            double da = 0.0, db = 0.0;
+            std::memcpy(&da, a, 8);
+            std::memcpy(&db, b, 8);
+            if (std::isnan(da) || std::isnan(db)) st.rflags |= (rflags::ZF | rflags::PF | rflags::CF);
+            else if (da < db) st.rflags |= rflags::CF;
+            else if (da == db) st.rflags |= rflags::ZF;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    // --- FMA3 (IEEE 754 single-rounding via std::fmaf / std::fma) ---
+    case InstOp::Vfmadd132ps:
+    case InstOp::Vfmadd213ps:
+    case InstOp::Vfmadd231ps:
+    case InstOp::Vfmadd132ss:
+    case InstOp::Vfmadd213ss:
+    case InstOp::Vfmadd231ss:
+    case InstOp::Vfmsub132ps:
+    case InstOp::Vfmsub213ps:
+    case InstOp::Vfmsub231ps:
+    case InstOp::Vfmsub213ss:
+    case InstOp::Vfnmadd132ps:
+    case InstOp::Vfnmadd213ps:
+    case InstOp::Vfnmadd231ps:
+    case InstOp::Vfnmsub132ps:
+    case InstOp::Vfnmsub213ps:
+    case InstOp::Vfnmsub231ps: {
+        uint8_t op1[32]{}, op2[32]{}, op3[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[0], op1)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[1], op2)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], op3)) return ExitReason::MemoryFault;
+        const bool is_scalar = (inst.op == InstOp::Vfmadd132ss || inst.op == InstOp::Vfmadd213ss ||
+                                inst.op == InstOp::Vfmadd231ss || inst.op == InstOp::Vfmsub213ss);
+        const bool is_132 = (inst.op == InstOp::Vfmadd132ps || inst.op == InstOp::Vfmadd132ss ||
+                             inst.op == InstOp::Vfmsub132ps || inst.op == InstOp::Vfnmadd132ps ||
+                             inst.op == InstOp::Vfnmsub132ps);
+        const bool is_213 = (inst.op == InstOp::Vfmadd213ps || inst.op == InstOp::Vfmadd213ss ||
+                             inst.op == InstOp::Vfmsub213ps || inst.op == InstOp::Vfmsub213ss ||
+                             inst.op == InstOp::Vfnmadd213ps || inst.op == InstOp::Vfnmsub213ps);
+        const bool neg_ab = (inst.op == InstOp::Vfnmadd132ps || inst.op == InstOp::Vfnmadd213ps ||
+                             inst.op == InstOp::Vfnmadd231ps || inst.op == InstOp::Vfnmsub132ps ||
+                             inst.op == InstOp::Vfnmsub213ps || inst.op == InstOp::Vfnmsub231ps);
+        const bool neg_c = (inst.op == InstOp::Vfmsub132ps || inst.op == InstOp::Vfmsub213ps ||
+                            inst.op == InstOp::Vfmsub213ss || inst.op == InstOp::Vfmsub231ps ||
+                            inst.op == InstOp::Vfnmsub132ps || inst.op == InstOp::Vfnmsub213ps ||
+                            inst.op == InstOp::Vfnmsub231ps);
+        const int lanes = is_scalar ? 1 : (inst.op_size == 32 ? 8 : 4);
+        for (int i = 0; i < lanes; ++i) {
+            float v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+            std::memcpy(&v1, op1 + i * 4, 4);
+            std::memcpy(&v2, op2 + i * 4, 4);
+            std::memcpy(&v3, op3 + i * 4, 4);
+            const float a = is_132 ? v1 : v2;
+            const float b = is_132 ? v3 : (is_213 ? v1 : v3);
+            const float c = is_132 ? v2 : (is_213 ? v3 : v1);
+            const float fr = std::fmaf(neg_ab ? -a : a, b, neg_c ? -c : c);
+            std::memcpy(op1 + i * 4, &fr, 4);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], op1, is_scalar ? 16u : inst.op_size)) {
+            return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Vfmadd132pd:
+    case InstOp::Vfmadd213pd:
+    case InstOp::Vfmadd231pd:
+    case InstOp::Vfmadd132sd:
+    case InstOp::Vfmadd213sd:
+    case InstOp::Vfmadd231sd:
+    case InstOp::Vfmsub132pd:
+    case InstOp::Vfmsub213pd:
+    case InstOp::Vfmsub231pd:
+    case InstOp::Vfmsub213sd:
+    case InstOp::Vfnmadd132pd:
+    case InstOp::Vfnmadd213pd:
+    case InstOp::Vfnmadd231pd:
+    case InstOp::Vfnmsub132pd:
+    case InstOp::Vfnmsub213pd:
+    case InstOp::Vfnmsub231pd: {
+        uint8_t op1[32]{}, op2[32]{}, op3[32]{};
+        if (!read_ymm(st, mem, inst, inst.ops[0], op1)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[1], op2)) return ExitReason::MemoryFault;
+        if (!read_ymm(st, mem, inst, inst.ops[2], op3)) return ExitReason::MemoryFault;
+        const bool is_scalar = (inst.op == InstOp::Vfmadd132sd || inst.op == InstOp::Vfmadd213sd ||
+                                inst.op == InstOp::Vfmadd231sd || inst.op == InstOp::Vfmsub213sd);
+        const bool is_132 = (inst.op == InstOp::Vfmadd132pd || inst.op == InstOp::Vfmadd132sd ||
+                             inst.op == InstOp::Vfmsub132pd || inst.op == InstOp::Vfnmadd132pd ||
+                             inst.op == InstOp::Vfnmsub132pd);
+        const bool is_213 = (inst.op == InstOp::Vfmadd213pd || inst.op == InstOp::Vfmadd213sd ||
+                             inst.op == InstOp::Vfmsub213pd || inst.op == InstOp::Vfmsub213sd ||
+                             inst.op == InstOp::Vfnmadd213pd || inst.op == InstOp::Vfnmsub213pd);
+        const bool neg_ab = (inst.op == InstOp::Vfnmadd132pd || inst.op == InstOp::Vfnmadd213pd ||
+                             inst.op == InstOp::Vfnmadd231pd || inst.op == InstOp::Vfnmsub132pd ||
+                             inst.op == InstOp::Vfnmsub213pd || inst.op == InstOp::Vfnmsub231pd);
+        const bool neg_c = (inst.op == InstOp::Vfmsub132pd || inst.op == InstOp::Vfmsub213pd ||
+                            inst.op == InstOp::Vfmsub213sd || inst.op == InstOp::Vfmsub231pd ||
+                            inst.op == InstOp::Vfnmsub132pd || inst.op == InstOp::Vfnmsub213pd ||
+                            inst.op == InstOp::Vfnmsub231pd);
+        const int lanes = is_scalar ? 1 : (inst.op_size == 32 ? 4 : 2);
+        for (int i = 0; i < lanes; ++i) {
+            double v1 = 0.0, v2 = 0.0, v3 = 0.0;
+            std::memcpy(&v1, op1 + i * 8, 8);
+            std::memcpy(&v2, op2 + i * 8, 8);
+            std::memcpy(&v3, op3 + i * 8, 8);
+            const double a = is_132 ? v1 : v2;
+            const double b = is_132 ? v3 : (is_213 ? v1 : v3);
+            const double c = is_132 ? v2 : (is_213 ? v3 : v1);
+            const double dr = std::fma(neg_ab ? -a : a, b, neg_c ? -c : c);
+            std::memcpy(op1 + i * 8, &dr, 8);
+        }
+        if (!write_ymm(st, mem, inst, inst.ops[0], op1, is_scalar ? 16u : inst.op_size)) {
+            return ExitReason::MemoryFault;
+        }
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    // --- BMI1 / BMI2 ---
+    case InstOp::Andn: {
+        uint64_t s1 = 0, s2 = 0;
+        if (!read_operand(st, mem, inst, inst.ops[1], s1)) return ExitReason::MemoryFault;
+        if (!read_operand(st, mem, inst, inst.ops[2], s2)) return ExitReason::MemoryFault;
+        const uint64_t res = (~s1 & s2) & mask;
+        st.rflags &= ~rflags::ARITH_MASK;
+        if ((res & sign_mask(w)) != 0) st.rflags |= rflags::SF;
+        if (res == 0) st.rflags |= rflags::ZF;
+        if (!write_operand(st, mem, inst, inst.ops[0], res)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Blsi:
+    case InstOp::Blsmsk:
+    case InstOp::Blsr: {
+        uint64_t src = 0;
+        if (!read_operand(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        src &= mask;
+        uint64_t res = 0;
+        bool cf = false;
+        if (inst.op == InstOp::Blsi) {
+            res = ((0ULL - src) & src) & mask;
+            cf = (src != 0ULL);
+        } else if (inst.op == InstOp::Blsmsk) {
+            res = ((src - 1ULL) ^ src) & mask;
+            cf = (src == 0ULL);
+        } else {
+            res = ((src - 1ULL) & src) & mask;
+            cf = (src == 0ULL);
+        }
+        st.rflags &= ~rflags::ARITH_MASK;
+        if ((res & sign_mask(w)) != 0) st.rflags |= rflags::SF;
+        if (res == 0) st.rflags |= rflags::ZF;
+        if (cf) st.rflags |= rflags::CF;
+        if (!write_operand(st, mem, inst, inst.ops[0], res)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Shlx:
+    case InstOp::Sarx:
+    case InstOp::Shrx: {
+        uint64_t val = 0, cnt = 0;
+        if (!read_operand(st, mem, inst, inst.ops[1], val)) return ExitReason::MemoryFault;
+        if (!read_operand(st, mem, inst, inst.ops[2], cnt)) return ExitReason::MemoryFault;
+        const uint32_t bits = w * 8u;
+        const uint32_t sh = static_cast<uint32_t>(cnt) & (bits - 1u);
+        uint64_t res = 0;
+        val &= mask;
+        if (inst.op == InstOp::Shlx) res = (val << sh) & mask;
+        else if (inst.op == InstOp::Shrx) res = val >> sh;
+        else {
+            const int64_t sv = sign_extend(val, w);
+            res = static_cast<uint64_t>(sv >> sh) & mask;
+        }
+        if (!write_operand(st, mem, inst, inst.ops[0], res)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Rorx: {
+        uint64_t val = 0;
+        if (!read_operand(st, mem, inst, inst.ops[1], val)) return ExitReason::MemoryFault;
+        const uint32_t bits = w * 8u;
+        const uint32_t rot = static_cast<uint32_t>(inst.ops[2].imm) & (bits - 1u);
+        val &= mask;
+        const uint64_t res = (rot == 0u) ? val : (((val >> rot) | (val << (bits - rot))) & mask);
+        if (!write_operand(st, mem, inst, inst.ops[0], res)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Mulx: {
+        uint64_t rhs = 0;
+        if (!read_operand(st, mem, inst, inst.ops[2], rhs)) return ExitReason::MemoryFault;
+        const uint64_t lhs = st.gpr[static_cast<uint8_t>(X86Reg::RDX)] & mask;
+        rhs &= mask;
+        uint64_t lo = 0, hi = 0;
+        if (w == 4) {
+            const uint64_t prod = lhs * rhs;
+            lo = prod & 0xFFFFFFFFULL;
+            hi = (prod >> 32) & 0xFFFFFFFFULL;
+        } else {
+            const unsigned __int128 prod = static_cast<unsigned __int128>(lhs) * rhs;
+            lo = static_cast<uint64_t>(prod);
+            hi = static_cast<uint64_t>(prod >> 64);
+        }
+        if (!write_operand(st, mem, inst, inst.ops[1], lo)) return ExitReason::MemoryFault;
+        if (!write_operand(st, mem, inst, inst.ops[0], hi)) return ExitReason::MemoryFault;
         st.rip = next_rip;
         return ExitReason::None;
     }

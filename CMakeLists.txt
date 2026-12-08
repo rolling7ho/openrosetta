@@ -127,6 +127,16 @@ else()
     )
 endif()
 
+if(NOT OPENROSETTA_ASAN)
+    add_executable(test_avx2_fma_sse42 tests/test_avx2_fma_sse42.cpp)
+    target_link_libraries(test_avx2_fma_sse42 PRIVATE openrosetta_core)
+    target_compile_options(test_avx2_fma_sse42 PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_avx2_fma_sse42 POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_avx2_fma_sse42>
+    )
+    add_test(NAME test_avx2_fma_sse42 COMMAND test_avx2_fma_sse42)
+endif()
+
 # 5. Thin native .app host bundle + Mach-O policy / C++ catch_bridge unwind tests
 set(HOST_APP_DIR "${CMAKE_CURRENT_BINARY_DIR}/OpenRosettaHost.app")
 file(MAKE_DIRECTORY "${HOST_APP_DIR}/Contents/MacOS")

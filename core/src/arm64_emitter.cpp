@@ -509,6 +509,15 @@ void Arm64Emitter::fdiv_d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x
 void Arm64Emitter::orr_16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EA01C00u, vd, vn, vm)); }
 void Arm64Emitter::eor_16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6E201C00u, vd, vn, vm)); }
 void Arm64Emitter::and_16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4E201C00u, vd, vn, vm)); }
+void Arm64Emitter::fmla_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4E20CC00u, vd, vn, vm)); }
+void Arm64Emitter::fmla_2d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4E60CC00u, vd, vn, vm)); }
+void Arm64Emitter::fmls_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EA0CC00u, vd, vn, vm)); }
+void Arm64Emitter::fmls_2d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EE0CC00u, vd, vn, vm)); }
+void Arm64Emitter::add_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EA08400u, vd, vn, vm)); }
+void Arm64Emitter::sub_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6EA08400u, vd, vn, vm)); }
+void Arm64Emitter::mul_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EA09C00u, vd, vn, vm)); }
+void Arm64Emitter::fneg_4s(uint8_t vd, uint8_t vn) { emit(0x6EA0F800u | ((static_cast<uint32_t>(vn) & 31u) << 5) | (vd & 31u)); }
+void Arm64Emitter::fneg_2d(uint8_t vd, uint8_t vn) { emit(0x6EE0F800u | ((static_cast<uint32_t>(vn) & 31u) << 5) | (vd & 31u)); }
 
 void Arm64Emitter::dup_4s_elem(uint8_t vd, uint8_t vn, uint8_t elem_idx) {
     emit(0x4E040400u | ((static_cast<uint32_t>(elem_idx) & 3u) << 19) |

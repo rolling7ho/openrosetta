@@ -43,6 +43,14 @@ bool inst_produces_flags(InstOp op) {
     case InstOp::Comisd:
     case InstOp::Ucomiss:
     case InstOp::Ucomisd:
+    case InstOp::Vucomiss:
+    case InstOp::Vucomisd:
+    case InstOp::Ptest:
+    case InstOp::Vptest:
+    case InstOp::Andn:
+    case InstOp::Blsi:
+    case InstOp::Blsmsk:
+    case InstOp::Blsr:
     case InstOp::Div:
     case InstOp::Idiv:
         return true;
@@ -83,6 +91,14 @@ bool inst_clobbers_all_arith_flags(InstOp op) {
     case InstOp::Comisd:
     case InstOp::Ucomiss:
     case InstOp::Ucomisd:
+    case InstOp::Vucomiss:
+    case InstOp::Vucomisd:
+    case InstOp::Ptest:
+    case InstOp::Vptest:
+    case InstOp::Andn:
+    case InstOp::Blsi:
+    case InstOp::Blsmsk:
+    case InstOp::Blsr:
     case InstOp::Div:
     case InstOp::Idiv:
         return true;
@@ -153,7 +169,10 @@ bool has_memory_read(const DecodedInst& inst) {
     case InstOp::Movs:
         return true;
     default:
-        return (inst.op_count >= 2 && inst.ops[1].kind == OperandKind::Mem);
+        for (uint8_t i = 1; i < inst.op_count; ++i) {
+            if (inst.ops[i].kind == OperandKind::Mem) return true;
+        }
+        return false;
     }
 }
 

@@ -160,6 +160,15 @@ public:
     void orr_16b(uint8_t vd, uint8_t vn, uint8_t vm);
     void eor_16b(uint8_t vd, uint8_t vn, uint8_t vm);
     void and_16b(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmla_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmla_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmls_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmls_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void add_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void sub_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void mul_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fneg_4s(uint8_t vd, uint8_t vn);
+    void fneg_2d(uint8_t vd, uint8_t vn);
     void dup_4s_elem(uint8_t vd, uint8_t vn, uint8_t elem_idx);
     void dup_2d_0(uint8_t vd, uint8_t vn);
     void fmov_s_to_w(A64Reg rd, uint8_t vn);

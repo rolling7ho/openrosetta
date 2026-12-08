@@ -23,10 +23,13 @@ def stage_prefix(prefix: pathlib.Path, wine_build: pathlib.Path) -> None:
         "uxtheme", "coml2", "version", "vulkan-1", "winevulkan",
     ]
     for name in wine_dlls:
-        dll_name = f"{name[:-4]}.dll" if name.endswith(".drv") else f"{name}.dll"
+        dll_name = name if name.endswith(".drv") else f"{name}.dll"
         src = wine_build / "dlls" / name / "aarch64-windows" / dll_name
         if src.exists():
             shutil.copy2(src, sys32 / dll_name)
+    explorer_src = wine_build / "programs" / "explorer" / "aarch64-windows" / "explorer.exe"
+    if explorer_src.exists():
+        shutil.copy2(explorer_src, sys32 / "explorer.exe")
 
 
 def main() -> int:
@@ -76,7 +79,13 @@ def main() -> int:
         shutil.rmtree(prefix, ignore_errors=True)
 
     out = proc.stdout.strip()
-    if proc.returncode != 0 or "VK_PASS|" not in out or "api=1.4." not in out or "elements=4096" not in out:
+    if (
+        proc.returncode != 0
+        or "VK_PASS|" not in out
+        or "api=1.4." not in out
+        or "elements=4096" not in out
+        or "wsi=VK_KHR_win32_surface" not in out
+    ):
         sys.stderr.write(
             f"FAIL: rc={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}\n"
         )

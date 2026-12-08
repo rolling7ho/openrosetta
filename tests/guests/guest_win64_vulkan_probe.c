@@ -80,22 +80,26 @@ static void fail_exit(const char* step, int32_t code, UINT exit_code) {
 #define VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO 3u
 #define VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO 5u
 #define VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO 12u
+#define VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR 1000009000u
 #define VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR 0x00000001u
 #define VK_BUFFER_USAGE_STORAGE_BUFFER_BIT 0x00000020u
 #define VK_SHARING_MODE_EXCLUSIVE 0u
 #define VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT 0x00000002u
 #define VK_MEMORY_PROPERTY_HOST_COHERENT_BIT 0x00000004u
+#define VK_TRUE 1u
 #define VK_MAKE_API_VERSION(variant, major, minor, patch) \
     ((((uint32_t)(variant)) << 29) | (((uint32_t)(major)) << 22) | (((uint32_t)(minor)) << 12) | ((uint32_t)(patch)))
 
 typedef uint64_t VkDeviceSize;
 typedef uint32_t VkFlags;
+typedef uint32_t VkBool32;
 typedef int32_t VkResult;
 typedef void* VkInstance;
 typedef void* VkPhysicalDevice;
 typedef void* VkDevice;
 typedef uint64_t VkBuffer;
 typedef uint64_t VkDeviceMemory;
+typedef uint64_t VkSurfaceKHR;
 
 typedef struct VkApplicationInfo {
     uint32_t sType;
@@ -197,6 +201,30 @@ typedef struct VkMemoryAllocateInfo {
     uint32_t memoryTypeIndex;
 } VkMemoryAllocateInfo;
 
+typedef struct VkWin32SurfaceCreateInfoKHR {
+    uint32_t sType;
+    const void* pNext;
+    VkFlags flags;
+    HINSTANCE hinstance;
+    HWND hwnd;
+} VkWin32SurfaceCreateInfoKHR;
+
+typedef struct VkSurfaceCapabilitiesKHR {
+    uint32_t minImageCount;
+    uint32_t maxImageCount;
+    uint32_t currentExtentWidth;
+    uint32_t currentExtentHeight;
+    uint32_t minImageExtentWidth;
+    uint32_t minImageExtentHeight;
+    uint32_t maxImageExtentWidth;
+    uint32_t maxImageExtentHeight;
+    uint32_t maxImageArrayLayers;
+    uint32_t supportedTransforms;
+    uint32_t currentTransform;
+    uint32_t supportedCompositeAlpha;
+    uint32_t supportedUsageFlags;
+} VkSurfaceCapabilitiesKHR;
+
 typedef void* (WINAPI* PFN_vkGetInstanceProcAddr)(VkInstance, const char*);
 typedef VkResult (WINAPI* PFN_vkEnumerateInstanceExtensionProperties)(const char*, uint32_t*, VkExtensionProperties*);
 typedef VkResult (WINAPI* PFN_vkCreateInstance)(const VkInstanceCreateInfo*, const void*, VkInstance*);
@@ -215,6 +243,24 @@ typedef void (WINAPI* PFN_vkFreeMemory)(VkDevice, VkDeviceMemory, const void*);
 typedef VkResult (WINAPI* PFN_vkBindBufferMemory)(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize);
 typedef VkResult (WINAPI* PFN_vkMapMemory)(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, void**);
 typedef void (WINAPI* PFN_vkUnmapMemory)(VkDevice, VkDeviceMemory);
+typedef VkResult (WINAPI* PFN_vkCreateWin32SurfaceKHR)(VkInstance, const VkWin32SurfaceCreateInfoKHR*, const void*, VkSurfaceKHR*);
+typedef void (WINAPI* PFN_vkDestroySurfaceKHR)(VkInstance, VkSurfaceKHR, const void*);
+typedef VkResult (WINAPI* PFN_vkGetPhysicalDeviceSurfaceSupportKHR)(VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32*);
+typedef VkResult (WINAPI* PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*);
+
+typedef LRESULT (WINAPI* PFN_DefWindowProcA)(HWND, UINT, WPARAM, LPARAM);
+typedef ATOM (WINAPI* PFN_RegisterClassExA)(const WNDCLASSEXA*);
+typedef HWND (WINAPI* PFN_CreateWindowExA)(DWORD, LPCSTR, LPCSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
+typedef BOOL (WINAPI* PFN_DestroyWindow)(HWND);
+
+static PFN_DefWindowProcA g_def_wnd_proc = NULL;
+
+static LRESULT CALLBACK probe_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (g_def_wnd_proc) {
+        return g_def_wnd_proc(hwnd, msg, wp, lp);
+    }
+    return 0;
+}
 
 void win64_entry(void) {
     HMODULE vk_mod = LoadLibraryA("vulkan-1.dll");
@@ -231,6 +277,8 @@ void win64_entry(void) {
     }
 
     int has_portability_enum = 0;
+    int has_surface = 0;
+    int has_win32_surface = 0;
     if (pfn_enum_inst_ext) {
         uint32_t ext_count = 0;
         if (pfn_enum_inst_ext(NULL, &ext_count, NULL) == VK_SUCCESS && ext_count > 0u) {
@@ -240,13 +288,27 @@ void win64_entry(void) {
                 for (uint32_t i = 0; i < ext_count; ++i) {
                     if (ascii_eq(exts[i].extensionName, "VK_KHR_portability_enumeration")) {
                         has_portability_enum = 1;
+                    } else if (ascii_eq(exts[i].extensionName, "VK_KHR_surface")) {
+                        has_surface = 1;
+                    } else if (ascii_eq(exts[i].extensionName, "VK_KHR_win32_surface")) {
+                        has_win32_surface = 1;
                     }
                 }
             }
         }
     }
+    if (!has_surface || !has_win32_surface) {
+        fail_exit("wsiExtensionsMissing", -1, 20u);
+    }
 
-    const char* inst_exts[1] = { "VK_KHR_portability_enumeration" };
+    const char* inst_exts[3];
+    uint32_t inst_ext_count = 0u;
+    inst_exts[inst_ext_count++] = "VK_KHR_surface";
+    inst_exts[inst_ext_count++] = "VK_KHR_win32_surface";
+    if (has_portability_enum) {
+        inst_exts[inst_ext_count++] = "VK_KHR_portability_enumeration";
+    }
+
     VkApplicationInfo app_info;
     zero_mem(&app_info, sizeof(app_info));
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -260,18 +322,17 @@ void win64_entry(void) {
     zero_mem(&inst_ci, sizeof(inst_ci));
     inst_ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     inst_ci.pApplicationInfo = &app_info;
+    inst_ci.enabledExtensionCount = inst_ext_count;
+    inst_ci.ppEnabledExtensionNames = inst_exts;
     if (has_portability_enum) {
         inst_ci.flags = VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
-        inst_ci.enabledExtensionCount = 1u;
-        inst_ci.ppEnabledExtensionNames = inst_exts;
     }
 
     VkInstance instance = NULL;
     VkResult vr = pfn_create_inst(&inst_ci, NULL, &instance);
     if (vr != VK_SUCCESS && has_portability_enum) {
         inst_ci.flags = 0u;
-        inst_ci.enabledExtensionCount = 0u;
-        inst_ci.ppEnabledExtensionNames = NULL;
+        inst_ci.enabledExtensionCount = 2u;
         vr = pfn_create_inst(&inst_ci, NULL, &instance);
     }
     if (vr != VK_SUCCESS || !instance) {
@@ -298,10 +359,19 @@ void win64_entry(void) {
     PFN_vkBindBufferMemory pfn_bind_buf = (PFN_vkBindBufferMemory)pfn_gipa(instance, "vkBindBufferMemory");
     PFN_vkMapMemory pfn_map_mem = (PFN_vkMapMemory)pfn_gipa(instance, "vkMapMemory");
     PFN_vkUnmapMemory pfn_unmap_mem = (PFN_vkUnmapMemory)pfn_gipa(instance, "vkUnmapMemory");
+    PFN_vkCreateWin32SurfaceKHR pfn_create_wsi =
+        (PFN_vkCreateWin32SurfaceKHR)pfn_gipa(instance, "vkCreateWin32SurfaceKHR");
+    PFN_vkDestroySurfaceKHR pfn_destroy_wsi =
+        (PFN_vkDestroySurfaceKHR)pfn_gipa(instance, "vkDestroySurfaceKHR");
+    PFN_vkGetPhysicalDeviceSurfaceSupportKHR pfn_surf_support =
+        (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)pfn_gipa(instance, "vkGetPhysicalDeviceSurfaceSupportKHR");
+    PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR pfn_surf_caps =
+        (PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)pfn_gipa(instance, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
 
     if (!pfn_enum_pd || !pfn_pd_props || !pfn_pd_mem || !pfn_create_dev ||
         !pfn_create_buf || !pfn_buf_req || !pfn_alloc_mem || !pfn_bind_buf ||
-        !pfn_map_mem || !pfn_unmap_mem) {
+        !pfn_map_mem || !pfn_unmap_mem || !pfn_create_wsi || !pfn_destroy_wsi ||
+        !pfn_surf_support || !pfn_surf_caps) {
         fail_exit("vkGetInstanceProcAddr", -1, 4u);
     }
 
@@ -322,6 +392,66 @@ void win64_entry(void) {
     VkPhysicalDeviceProperties pd_props;
     zero_mem(&pd_props, sizeof(pd_props));
     pfn_pd_props(pd, &pd_props);
+
+    HMODULE user32_mod = LoadLibraryA("user32.dll");
+    if (!user32_mod) {
+        fail_exit("LoadLibraryA_user32", (int32_t)GetLastError(), 21u);
+    }
+    g_def_wnd_proc = (PFN_DefWindowProcA)GetProcAddress(user32_mod, "DefWindowProcA");
+    PFN_RegisterClassExA pfn_reg_class = (PFN_RegisterClassExA)GetProcAddress(user32_mod, "RegisterClassExA");
+    PFN_CreateWindowExA pfn_create_win = (PFN_CreateWindowExA)GetProcAddress(user32_mod, "CreateWindowExA");
+    PFN_DestroyWindow pfn_destroy_win = (PFN_DestroyWindow)GetProcAddress(user32_mod, "DestroyWindow");
+    if (!g_def_wnd_proc || !pfn_reg_class || !pfn_create_win || !pfn_destroy_win) {
+        fail_exit("GetProcAddress_user32", -1, 22u);
+    }
+
+    HINSTANCE hinst = GetModuleHandleA(NULL);
+    WNDCLASSEXA wc;
+    zero_mem(&wc, sizeof(wc));
+    wc.cbSize = (UINT)sizeof(wc);
+    wc.lpfnWndProc = probe_wnd_proc;
+    wc.hInstance = hinst;
+    wc.lpszClassName = "OpenRosettaVkWsiClass";
+    pfn_reg_class(&wc);
+
+    HWND hwnd = pfn_create_win(0u, "OpenRosettaVkWsiClass", "OpenRosettaVkWsi",
+                               WS_OVERLAPPEDWINDOW, 0, 0, 256, 256, NULL, NULL, hinst, NULL);
+    if (!hwnd) {
+        fail_exit("CreateWindowExA", (int32_t)GetLastError(), 23u);
+    }
+
+    VkWin32SurfaceCreateInfoKHR surf_ci;
+    zero_mem(&surf_ci, sizeof(surf_ci));
+    surf_ci.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+    surf_ci.hinstance = hinst;
+    surf_ci.hwnd = hwnd;
+
+    VkSurfaceKHR surface = 0;
+    vr = pfn_create_wsi(instance, &surf_ci, NULL, &surface);
+    if (vr != VK_SUCCESS || surface == 0) {
+        pfn_destroy_win(hwnd);
+        fail_exit("vkCreateWin32SurfaceKHR", vr, 24u);
+    }
+
+    VkBool32 surf_supported = 0u;
+    vr = pfn_surf_support(pd, 0u, surface, &surf_supported);
+    if (vr != VK_SUCCESS || surf_supported != VK_TRUE) {
+        pfn_destroy_wsi(instance, surface, NULL);
+        pfn_destroy_win(hwnd);
+        fail_exit("vkGetPhysicalDeviceSurfaceSupportKHR", vr, 25u);
+    }
+
+    VkSurfaceCapabilitiesKHR surf_caps;
+    zero_mem(&surf_caps, sizeof(surf_caps));
+    vr = pfn_surf_caps(pd, surface, &surf_caps);
+    if (vr != VK_SUCCESS || surf_caps.minImageCount < 1u) {
+        pfn_destroy_wsi(instance, surface, NULL);
+        pfn_destroy_win(hwnd);
+        fail_exit("vkGetPhysicalDeviceSurfaceCapabilitiesKHR", vr, 26u);
+    }
+
+    pfn_destroy_wsi(instance, surface, NULL);
+    pfn_destroy_win(hwnd);
 
     int has_portability_subset = 0;
     if (pfn_enum_dev_ext) {
@@ -477,6 +607,8 @@ void win64_entry(void) {
     append_hex32(out, &pos, checksum);
     append_str(out, &pos, "|elements=");
     append_u64(out, &pos, kElements);
+    append_str(out, &pos, "|wsi=VK_KHR_win32_surface|surf_min_imgs=");
+    append_u64(out, &pos, surf_caps.minImageCount);
     out[pos++] = '\n';
     write_stdout(out, pos);
     ExitProcess(0u);

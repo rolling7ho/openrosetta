@@ -5,6 +5,7 @@
 #include "openrosetta/core/jit_arena.hpp"
 #include "openrosetta/core/tier0_interpreter.hpp"
 #include "openrosetta/core/tier1_compiler.hpp"
+#include "openrosetta/core/tier2_compiler.hpp"
 #include "openrosetta/core/x86_decoder.hpp"
 
 #include <algorithm>
@@ -607,5 +608,170 @@ int main(int argc, char** argv) {
     for (const auto& [k, v] : t1_bad_ops) {
         std::fprintf(stderr, "  t1_bad_op[%s] = %llu\n", k.c_str(), (unsigned long long)v);
     }
-    return (tier0_mismatches == 0 && tier1_mismatches == 0) ? 0 : 1;
+
+    // --- Live Rosetta 2 Differential Check for SSSE3 / SSE4.1 / SSE4.2 Sequences (<= 15B) ---
+    uint64_t sse4_vecs_tested = 0;
+    uint64_t sse4_mismatches = 0;
+    if (!use_golden) {
+        struct Sse4Case {
+            const char* name;
+            std::vector<uint8_t> code;
+            uint64_t rflags_mask;
+            bool checks_rax;
+        };
+        const std::vector<Sse4Case> cases = {
+            {"pshufb",   {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x00,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"pmulld",   {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x40,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"ptest",    {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x17,0x06}, (rflags::ZF | rflags::CF), false},
+            {"pcmpeqq",  {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x29,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"pminsd",   {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x39,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"pmaxsd",   {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x3D,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"pmovsxbd", {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x21,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"pmovzxwd", {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x38,0x33,0x06, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"crc32_8",  {0xF2,0x0F,0x38,0xF0,0x06}, 0ULL, true},
+            {"crc32_32", {0xF2,0x0F,0x38,0xF1,0x06}, 0ULL, true},
+            {"crc32_64", {0xF2,0x48,0x0F,0x38,0xF1,0x06}, 0ULL, true},
+            {"palignr",  {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x3A,0x0F,0x06,0x05, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"roundps",  {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x3A,0x08,0x06,0x01, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+            {"pextrd",   {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x3A,0x16,0xC0,0x02}, 0ULL, true},
+            {"pinsrd",   {0xF3,0x0F,0x6F,0x07, 0x66,0x0F,0x3A,0x22,0xC0,0x01, 0xF3,0x0F,0x7F,0x03}, 0ULL, false},
+        };
+
+        std::vector<OracleVecIn> s_in;
+        std::vector<size_t> s_case_idx;
+        uint64_t srng = 0x55E420261208ULL;
+        auto s_next = [&]() -> uint64_t { return splitmix64(srng); };
+        for (size_t ci = 0; ci < cases.size(); ++ci) {
+            for (int iter = 0; iter < 16; ++iter) {
+                OracleVecIn v{};
+                for (int r = 0; r < 16; ++r) v.gpr[r] = s_next();
+                v.gpr[7] = 0;    // RDI -> mem+0 (lhs)
+                v.gpr[6] = 16;   // RSI -> mem+16 (rhs)
+                v.gpr[3] = 32;   // RBX -> mem+32 (out)
+                v.mem_ptr_regs_mask = (1u << 7) | (1u << 6) | (1u << 3);
+                v.rflags = rflags::RESERVED1 | rflags::IF;
+                for (size_t b = 0; b < 32; b += 8) {
+                    uint64_t val = s_next();
+                    std::memcpy(v.mem + b, &val, 8);
+                }
+                if (std::string(cases[ci].name) == "roundps") {
+                    const float fs[4] = {1.5f, -2.5f, 3.75f, -0.125f};
+                    std::memcpy(v.mem + 16, fs, 16);
+                } else if (std::string(cases[ci].name) == "ptest") {
+                    if (iter % 3 == 0) std::memset(v.mem + 16, 0, 16);
+                    else if (iter % 3 == 1) std::memcpy(v.mem + 16, v.mem, 16);
+                }
+                v.code_len = static_cast<uint8_t>(cases[ci].code.size());
+                std::memcpy(v.code, cases[ci].code.data(), v.code_len);
+                s_in.push_back(v);
+                s_case_idx.push_back(ci);
+            }
+        }
+
+        std::vector<OracleVecOut> s_out;
+        if (!run_live_x86_64(runner_path, s_in, s_out)) {
+            std::fprintf(stderr, "Live arch -x86_64 SSE4 oracle run failed\n");
+            return 5;
+        }
+
+        Tier2Compiler t2(arena);
+        for (size_t idx = 0; idx < s_in.size(); ++idx) {
+            const auto& iv = s_in[idx];
+            const auto& rv = s_out[idx];
+            const auto& sc = cases[s_case_idx[idx]];
+            ++sse4_vecs_tested;
+
+            // Tier-0 run_until
+            std::array<uint8_t, 512> t0_mem{};
+            constexpr uint64_t kT0Base = 0x20000000ULL;
+            std::memcpy(t0_mem.data(), iv.mem, 256);
+            std::memcpy(t0_mem.data() + 256, iv.code, iv.code_len);
+            FlatMemoryView t0_view(kT0Base, t0_mem);
+            CPUState s0{};
+            for (int r = 0; r < 16; ++r) {
+                s0.gpr[r] = iv.gpr[r] + (((iv.mem_ptr_regs_mask >> r) & 1u) ? kT0Base : 0ULL);
+            }
+            s0.rflags = iv.rflags;
+            s0.rip = kT0Base + 256;
+            if (Tier0Interpreter::run_until(s0, t0_view, kT0Base + 256 + iv.code_len, 16) != ExitReason::Returned) {
+                std::fprintf(stderr, "Tier-0 SSE4 step error on %s\n", sc.name);
+                return 6;
+            }
+            bool bad0 = (std::memcmp(t0_mem.data() + 32, rv.mem + 32, 16) != 0);
+            if ((s0.rflags & sc.rflags_mask) != (rv.rflags & sc.rflags_mask)) bad0 = true;
+            if (sc.checks_rax && s0.gpr[0] != rv.gpr[0]) bad0 = true;
+            if (bad0) {
+                ++sse4_mismatches;
+                std::fprintf(stderr, "SSE4 Tier-0 MISMATCH op=%s idx=%zu rax=0x%llx/0x%llx rf=0x%llx/0x%llx\n",
+                             sc.name, idx, (unsigned long long)s0.gpr[0], (unsigned long long)rv.gpr[0],
+                             (unsigned long long)(s0.rflags & sc.rflags_mask),
+                             (unsigned long long)(rv.rflags & sc.rflags_mask));
+            }
+
+            if (!tier0_only) {
+                // Tier-2 run with Tier-0 step on Unimplemented (re-compile from current rip on resume)
+                std::memcpy(host_sandbox, iv.mem, 256);
+                std::memcpy(host_sandbox + 256, iv.code, iv.code_len);
+                DirectHostMemoryView hv;
+                ElisionConfig ecfg{};
+                ecfg.enable_tso = true;
+                ecfg.elide_local_stack = false;
+                CPUState s2{};
+                for (int r = 0; r < 16; ++r) {
+                    s2.gpr[r] = iv.gpr[r] + (((iv.mem_ptr_regs_mask >> r) & 1u) ? host_mem_base : 0ULL);
+                }
+                s2.rflags = iv.rflags;
+                s2.rip = host_mem_base + 256;
+                const uint64_t end_rip = host_mem_base + 256 + iv.code_len;
+                int guard_steps = 0;
+                while (s2.rip != end_rip && guard_steps++ < 64) {
+                    if (arena.used() > arena.capacity() - 8192) arena.reset();
+                    size_t rem_insts = 0;
+                    for (uint64_t p = s2.rip; p < end_rip;) {
+                        auto di = decode_x86_64(std::span<const uint8_t>(
+                            reinterpret_cast<const uint8_t*>(p), static_cast<size_t>(end_rip - p)), p);
+                        if (!di || di->length == 0) break;
+                        ++rem_insts;
+                        p += di->length;
+                    }
+                    if (rem_insts == 0) break;
+                    Tier2CodeArtifact art{};
+                    if (!t2.compile_region_relocatable(s2.rip, 0, 0, hv, ecfg, art, rem_insts)) {
+                        std::fprintf(stderr, "SSE4 Tier-2 compile failed on %s\n", sc.name);
+                        return 7;
+                    }
+                    void* code = arena.publish_code(art.words.data(), art.words.size());
+                    CompiledUnit u2{code, s2.rip, art.guest_end_offset,
+                                    art.words.size() * 4u, art.stats};
+                    s2.exit_reason = ExitReason::None;
+                    Tier2Compiler::execute(s2, u2);
+                    if (s2.exit_reason == ExitReason::Unimplemented) {
+                        if (Tier0Interpreter::step(s2, hv) != ExitReason::None) {
+                            std::fprintf(stderr, "SSE4 Tier-2 fallback step error on %s\n", sc.name);
+                            return 8;
+                        }
+                    } else if (s2.exit_reason != ExitReason::Returned && s2.exit_reason != ExitReason::None) {
+                        std::fprintf(stderr, "SSE4 Tier-2 unexpected exit=%d on %s\n", (int)s2.exit_reason, sc.name);
+                        return 9;
+                    }
+                }
+                if (s2.rip != end_rip) {
+                    std::fprintf(stderr, "SSE4 Tier-2 step cap reached on %s\n", sc.name);
+                    return 9;
+                }
+                bool bad2 = (std::memcmp(host_sandbox + 32, rv.mem + 32, 16) != 0);
+                if ((s2.rflags & sc.rflags_mask) != (rv.rflags & sc.rflags_mask)) bad2 = true;
+                if (sc.checks_rax && s2.gpr[0] != rv.gpr[0]) bad2 = true;
+                if (bad2) {
+                    ++sse4_mismatches;
+                    std::fprintf(stderr, "SSE4 Tier-2 MISMATCH op=%s idx=%zu\n", sc.name, idx);
+                }
+            }
+        }
+        std::printf("test_differential_oracle sse4_live: vectors=%llu mismatches=%llu\n",
+                    (unsigned long long)sse4_vecs_tested,
+                    (unsigned long long)sse4_mismatches);
+    }
+
+    return (tier0_mismatches == 0 && tier1_mismatches == 0 && sse4_mismatches == 0) ? 0 : 1;
 }

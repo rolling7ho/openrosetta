@@ -24,6 +24,9 @@ constexpr A64Reg kScratch6 = A64Reg::X14;
 constexpr A64Reg kScratch7 = A64Reg::X15;
 
 constexpr uint8_t kVecScratch0 = 16;
+constexpr uint8_t kVecScratch1 = 17;
+constexpr uint8_t kVecScratch2 = 18;
+constexpr uint8_t kVecScratch3 = 19;
 
 uint64_t width_mask_u64(uint8_t w) {
     if (w == 1) return 0xFFULL;
@@ -445,6 +448,57 @@ void emit_store_xmm_mem(Arm64Emitter& e, const RelocContext& rc, const IRNode& n
     if (bits == 128) e.str_q_uoff(vt, kScratch0, 0);
     else if (bits == 64) e.str_d_uoff(vt, kScratch0, 0);
     else e.str_s_uoff(vt, kScratch0, 0);
+}
+
+void emit_load_ymm_mem(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
+                       const MemOperand& m, bool is256, uint8_t vt_lo, uint8_t vt_hi) {
+    if (!is256) {
+        emit_load_xmm_mem(e, rc, node, m, 128, vt_lo);
+        return;
+    }
+    emit_effective_read_ea(e, rc, node, m, kScratch0, kScratch4, kScratch5);
+    e.ldr_q_uoff(vt_lo, kScratch0, 0);
+    e.ldr_q_uoff(vt_hi, kScratch0, 16);
+    if (node.load_order == MemOrder::AcquireRCpc || node.load_order == MemOrder::SeqCst) {
+        e.dmb(A64DmbOpt::ISHLD);
+    }
+}
+
+void emit_store_ymm_mem(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
+                        const MemOperand& m, bool is256, uint8_t vt_lo, uint8_t vt_hi) {
+    if (!is256) {
+        emit_store_xmm_mem(e, rc, node, m, 128, vt_lo);
+        return;
+    }
+    emit_compute_ea(e, rc, node.inst, m, kScratch0, kScratch4);
+    if (node.store_order == MemOrder::Release || node.store_order == MemOrder::SeqCst) {
+        e.dmb(A64DmbOpt::ISH);
+    }
+    e.str_q_uoff(vt_lo, kScratch0, 0);
+    e.str_q_uoff(vt_hi, kScratch0, 16);
+}
+
+void emit_zero_ymm_hi(Arm64Emitter& e, uint8_t reg_idx) {
+    e.eor_16b(kVecScratch3, kVecScratch3, kVecScratch3);
+    e.str_q_uoff(kVecScratch3, kCpu, static_cast<uint32_t>(kOffsetYmm + (reg_idx & 15u) * 32u + 16u));
+}
+
+void emit_neon_vex_alu(Arm64Emitter& e, InstOp op, uint8_t vd, uint8_t vn, uint8_t vm) {
+    switch (op) {
+    case InstOp::Vaddps:  e.fadd_4s(vd, vn, vm); break;
+    case InstOp::Vsubps:  e.fsub_4s(vd, vn, vm); break;
+    case InstOp::Vmulps:  e.fmul_4s(vd, vn, vm); break;
+    case InstOp::Vaddpd:  e.fadd_2d(vd, vn, vm); break;
+    case InstOp::Vsubpd:  e.fsub_2d(vd, vn, vm); break;
+    case InstOp::Vmulpd:  e.fmul_2d(vd, vn, vm); break;
+    case InstOp::Vpxor:   e.eor_16b(vd, vn, vm); break;
+    case InstOp::Vpand:   e.and_16b(vd, vn, vm); break;
+    case InstOp::Vpor:    e.orr_16b(vd, vn, vm); break;
+    case InstOp::Vpaddd:  e.add_4s(vd, vn, vm); break;
+    case InstOp::Vpsubd:  e.sub_4s(vd, vn, vm); break;
+    case InstOp::Vpmulld: e.mul_4s(vd, vn, vm); break;
+    default: break;
+    }
 }
 
 // Updates PF, ZF, SF in rflags (x_rf) from x_res at width w using NEON v16 scratch (never v0)
@@ -898,6 +952,31 @@ bool Tier2Compiler::compile_region_relocatable(
         case InstOp::Mulsd:
         case InstOp::Divsd:
         case InstOp::Movddup:
+        case InstOp::Vzeroupper:
+        case InstOp::Vmovaps:
+        case InstOp::Vmovups:
+        case InstOp::Vmovapd:
+        case InstOp::Vmovupd:
+        case InstOp::Vmovdqa:
+        case InstOp::Vmovdqu:
+        case InstOp::Vaddps:
+        case InstOp::Vsubps:
+        case InstOp::Vmulps:
+        case InstOp::Vaddpd:
+        case InstOp::Vsubpd:
+        case InstOp::Vmulpd:
+        case InstOp::Vpxor:
+        case InstOp::Vpand:
+        case InstOp::Vpor:
+        case InstOp::Vpaddd:
+        case InstOp::Vpsubd:
+        case InstOp::Vpmulld:
+        case InstOp::Vfmadd132ps:
+        case InstOp::Vfmadd213ps:
+        case InstOp::Vfmadd231ps:
+        case InstOp::Vfmadd132pd:
+        case InstOp::Vfmadd213pd:
+        case InstOp::Vfmadd231pd:
             return;
         case InstOp::Mov:
         case InstOp::Movzx:
@@ -2402,6 +2481,151 @@ bool Tier2Compiler::compile_region_relocatable(
             e.movz(true, kScratch1, 1);
             e.bfi(true, kScratch0, kScratch1, 10, 1);
             e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRflags));
+            break;
+        }
+
+        // --- Native 128/256-bit AVX / AVX2 / FMA3 (pinned low 128b + Q-reg high 128b) ---
+        case InstOp::Vzeroupper: {
+            e.eor_16b(kVecScratch0, kVecScratch0, kVecScratch0);
+            for (uint32_t r = 0; r < 16u; ++r) {
+                e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + r * 32u + 16u));
+            }
+            break;
+        }
+
+        case InstOp::Vmovaps:
+        case InstOp::Vmovups:
+        case InstOp::Vmovapd:
+        case InstOp::Vmovupd:
+        case InstOp::Vmovdqa:
+        case InstOp::Vmovdqu: {
+            const bool is256 = (w == 32);
+            if (inst.ops[0].kind == OperandKind::Xmm && inst.ops[1].kind == OperandKind::Xmm) {
+                const uint8_t vd = inst.ops[0].reg & 15u;
+                const uint8_t vm = inst.ops[1].reg & 15u;
+                if (vd != vm) e.orr_16b(vd, vm, vm);
+                if (is256) {
+                    if (vd != vm) {
+                        e.ldr_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
+                        e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                    }
+                } else {
+                    emit_zero_ymm_hi(e, vd);
+                }
+            } else if (inst.ops[0].kind == OperandKind::Xmm && inst.ops[1].kind == OperandKind::Mem) {
+                const uint8_t vd = inst.ops[0].reg & 15u;
+                emit_load_ymm_mem(e, rc, node, inst.ops[1].mem, is256, vd, kVecScratch0);
+                if (is256) e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                else emit_zero_ymm_hi(e, vd);
+            } else if (inst.ops[0].kind == OperandKind::Mem && inst.ops[1].kind == OperandKind::Xmm) {
+                const uint8_t vm = inst.ops[1].reg & 15u;
+                if (is256) e.ldr_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
+                emit_store_ymm_mem(e, rc, node, inst.ops[0].mem, is256, vm, kVecScratch0);
+            } else {
+                emit_exit_jump(e, rc, inst.address, ExitReason::Unimplemented, epilogue);
+            }
+            break;
+        }
+
+        case InstOp::Vaddps:
+        case InstOp::Vsubps:
+        case InstOp::Vmulps:
+        case InstOp::Vaddpd:
+        case InstOp::Vsubpd:
+        case InstOp::Vmulpd:
+        case InstOp::Vpxor:
+        case InstOp::Vpand:
+        case InstOp::Vpor:
+        case InstOp::Vpaddd:
+        case InstOp::Vpsubd:
+        case InstOp::Vpmulld: {
+            const bool is256 = (w == 32);
+            const uint8_t vd = inst.ops[0].reg & 15u;
+            const uint8_t v1 = inst.ops[1].reg & 15u;
+            uint8_t v2_lo = kVecScratch0;
+            if (inst.ops[2].kind == OperandKind::Xmm) {
+                v2_lo = inst.ops[2].reg & 15u;
+                if (is256) {
+                    e.ldr_q_uoff(kVecScratch1, kCpu, static_cast<uint32_t>(kOffsetYmm + v2_lo * 32u + 16u));
+                }
+            } else {
+                emit_load_ymm_mem(e, rc, node, inst.ops[2].mem, is256, kVecScratch0, kVecScratch1);
+            }
+            if (is256) {
+                e.ldr_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + v1 * 32u + 16u));
+                emit_neon_vex_alu(e, inst.op, kVecScratch2, kVecScratch2, kVecScratch1);
+                e.str_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+            } else {
+                emit_zero_ymm_hi(e, vd);
+            }
+            emit_neon_vex_alu(e, inst.op, vd, v1, v2_lo);
+            break;
+        }
+
+        case InstOp::Vfmadd132ps:
+        case InstOp::Vfmadd213ps:
+        case InstOp::Vfmadd231ps:
+        case InstOp::Vfmadd132pd:
+        case InstOp::Vfmadd213pd:
+        case InstOp::Vfmadd231pd: {
+            const bool is256 = (w == 32);
+            const bool is_pd = (inst.op == InstOp::Vfmadd132pd || inst.op == InstOp::Vfmadd213pd ||
+                                inst.op == InstOp::Vfmadd231pd);
+            const bool is_132 = (inst.op == InstOp::Vfmadd132ps || inst.op == InstOp::Vfmadd132pd);
+            const bool is_213 = (inst.op == InstOp::Vfmadd213ps || inst.op == InstOp::Vfmadd213pd);
+            const uint8_t vd = inst.ops[0].reg & 15u;
+            const uint8_t v1 = inst.ops[1].reg & 15u;
+            uint8_t v2_lo = kVecScratch0;
+            if (inst.ops[2].kind == OperandKind::Xmm) {
+                v2_lo = inst.ops[2].reg & 15u;
+                if (is256) {
+                    e.ldr_q_uoff(kVecScratch1, kCpu, static_cast<uint32_t>(kOffsetYmm + v2_lo * 32u + 16u));
+                }
+            } else {
+                emit_load_ymm_mem(e, rc, node, inst.ops[2].mem, is256, kVecScratch0, kVecScratch1);
+            }
+
+            if (is256) {
+                const uint32_t d_hi = static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u);
+                const uint32_t s1_hi = static_cast<uint32_t>(kOffsetYmm + v1 * 32u + 16u);
+                if (is_132) {
+                    e.ldr_q_uoff(kVecScratch2, kCpu, d_hi);
+                    e.ldr_q_uoff(kVecScratch3, kCpu, s1_hi);
+                    if (is_pd) e.fmla_2d(kVecScratch3, kVecScratch2, kVecScratch1);
+                    else e.fmla_4s(kVecScratch3, kVecScratch2, kVecScratch1);
+                    e.str_q_uoff(kVecScratch3, kCpu, d_hi);
+                } else if (is_213) {
+                    e.ldr_q_uoff(kVecScratch2, kCpu, s1_hi);
+                    e.ldr_q_uoff(kVecScratch3, kCpu, d_hi);
+                    if (is_pd) e.fmla_2d(kVecScratch1, kVecScratch2, kVecScratch3);
+                    else e.fmla_4s(kVecScratch1, kVecScratch2, kVecScratch3);
+                    e.str_q_uoff(kVecScratch1, kCpu, d_hi);
+                } else {
+                    e.ldr_q_uoff(kVecScratch2, kCpu, s1_hi);
+                    e.ldr_q_uoff(kVecScratch3, kCpu, d_hi);
+                    if (is_pd) e.fmla_2d(kVecScratch3, kVecScratch2, kVecScratch1);
+                    else e.fmla_4s(kVecScratch3, kVecScratch2, kVecScratch1);
+                    e.str_q_uoff(kVecScratch3, kCpu, d_hi);
+                }
+            } else {
+                emit_zero_ymm_hi(e, vd);
+            }
+
+            // Low 128-bit lane in live v0..v15 (copy accumulator to kVecScratch2 to avoid alias hazards)
+            if (is_132) {
+                e.orr_16b(kVecScratch2, v1, v1);
+                if (is_pd) e.fmla_2d(kVecScratch2, vd, v2_lo);
+                else e.fmla_4s(kVecScratch2, vd, v2_lo);
+            } else if (is_213) {
+                e.orr_16b(kVecScratch2, v2_lo, v2_lo);
+                if (is_pd) e.fmla_2d(kVecScratch2, v1, vd);
+                else e.fmla_4s(kVecScratch2, v1, vd);
+            } else {
+                e.orr_16b(kVecScratch2, vd, vd);
+                if (is_pd) e.fmla_2d(kVecScratch2, v1, v2_lo);
+                else e.fmla_4s(kVecScratch2, v1, v2_lo);
+            }
+            e.orr_16b(vd, kVecScratch2, kVecScratch2);
             break;
         }
 

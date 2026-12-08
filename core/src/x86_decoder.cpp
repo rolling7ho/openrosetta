@@ -414,9 +414,16 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         return true;
     }
 
-    // CPUID: 0F A2, RDTSC: 0F 31
+    // CPUID: 0F A2, RDTSC: 0F 31, XGETBV: 0F 01 D0
     if (op2 == 0xA2u || op2 == 0x31u) {
         inst.op = (op2 == 0xA2u) ? InstOp::Cpuid : InstOp::Rdtsc;
+        inst.op_count = 0;
+        return true;
+    }
+    if (op2 == 0x01u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm) || modrm != 0xD0u) return false;
+        inst.op = InstOp::Xgetbv;
         inst.op_count = 0;
         return true;
     }
@@ -607,12 +614,13 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
     }
 
     // SSE2 packed integer / unpack:
-    // 66 0F {14, 15, 60, 61, 62, 67, 68, 6B, 6C, 74, 76, D4, DB, DE, DF, EB, FB, FC, FE}
+    // 66 0F {14, 15, 60, 61, 62, 63, 67, 68, 6B, 6C, 6D, 74, 76, D4, DB, DE, DF, EB, FB, FC, FE}
     if ((op2 == 0x14u || op2 == 0x15u || op2 == 0x60u || op2 == 0x61u ||
-         op2 == 0x62u || op2 == 0x67u || op2 == 0x68u || op2 == 0x6Bu ||
-         op2 == 0x6Cu || op2 == 0x74u || op2 == 0x76u || op2 == 0xD4u ||
-         op2 == 0xDBu || op2 == 0xDEu || op2 == 0xDFu || op2 == 0xEBu ||
-         op2 == 0xFBu || op2 == 0xFCu || op2 == 0xFEu) &&
+         op2 == 0x62u || op2 == 0x63u || op2 == 0x67u || op2 == 0x68u ||
+         op2 == 0x6Bu || op2 == 0x6Cu || op2 == 0x6Du || op2 == 0x74u ||
+         op2 == 0x76u || op2 == 0xD4u || op2 == 0xDBu || op2 == 0xDEu ||
+         op2 == 0xDFu || op2 == 0xEBu || op2 == 0xFBu || op2 == 0xFCu ||
+         op2 == 0xFEu) &&
         pfx.has_66) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
@@ -621,10 +629,12 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         else if (op2 == 0x60u) inst.op = InstOp::Punpcklbw;
         else if (op2 == 0x61u) inst.op = InstOp::Punpcklwd;
         else if (op2 == 0x62u) inst.op = InstOp::Punpckldq;
+        else if (op2 == 0x63u) inst.op = InstOp::Packsswb;
         else if (op2 == 0x67u) inst.op = InstOp::Packuswb;
         else if (op2 == 0x68u) inst.op = InstOp::Punpckhbw;
         else if (op2 == 0x6Bu) inst.op = InstOp::Packssdw;
         else if (op2 == 0x6Cu) inst.op = InstOp::Punpcklqdq;
+        else if (op2 == 0x6Du) inst.op = InstOp::Punpckhqdq;
         else if (op2 == 0x74u) inst.op = InstOp::Pcmpeqb;
         else if (op2 == 0x76u) inst.op = InstOp::Pcmpeqd;
         else if (op2 == 0xD4u) inst.op = InstOp::Paddq;
@@ -687,14 +697,27 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
     }
 
     // PSLLQ / PSRLQ xmm, imm8: 66 0F 73 /6 ib, /2 ib
-    if (op2 == 0x73u && pfx.has_66) {
+    if ((op2 == 0x71u || op2 == 0x72u || op2 == 0x73u) && pfx.has_66) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm) || (modrm & 0xC0u) != 0xC0u) return false;
         const uint8_t reg_ext = (modrm >> 3) & 7u;
-        if (reg_ext != 2u && reg_ext != 6u) return false;
+        if (op2 == 0x71u) {
+            if (reg_ext == 2u) inst.op = InstOp::Psrlw;
+            else if (reg_ext == 4u) inst.op = InstOp::Psraw;
+            else if (reg_ext == 6u) inst.op = InstOp::Psllw;
+            else return false;
+        } else if (op2 == 0x72u) {
+            if (reg_ext == 2u) inst.op = InstOp::Psrld;
+            else if (reg_ext == 4u) inst.op = InstOp::Psrad;
+            else if (reg_ext == 6u) inst.op = InstOp::Pslld;
+            else return false;
+        } else {
+            if (reg_ext == 2u) inst.op = InstOp::Psrlq;
+            else if (reg_ext == 6u) inst.op = InstOp::Psllq;
+            else return false;
+        }
         uint8_t imm8 = 0;
         if (!br.read_u8(imm8)) return false;
-        inst.op = (reg_ext == 6u) ? InstOp::Psllq : InstOp::Psrlq;
         inst.op_size = 16;
         inst.op_count = 2;
         inst.ops[0] = make_xmm(modrm & 7u, 16, pfx.rex_b);
@@ -702,32 +725,547 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         return true;
     }
 
-    // 3-byte opcode escape 0F 3A (PBLENDW 0x0E, PEXTRQ 0x16)
+    // 3-byte opcode escape 0F 38 (SSSE3 / SSE4.1 / SSE4.2)
+    if (op2 == 0x38u) {
+        uint8_t op3 = 0;
+        if (!br.read_u8(op3)) return false;
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        if (pfx.has_f2 && (op3 == 0xF0u || op3 == 0xF1u)) {
+            const uint8_t dst_w = pfx.rex_w ? 8 : 4;
+            const uint8_t src_w = (op3 == 0xF0u) ? 1 : (pfx.rex_w ? 8 : (pfx.has_66 ? 2 : 4));
+            inst.op = InstOp::Crc32;
+            inst.op_size = src_w;
+            inst.op_count = 2;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, dst_w, pfx.rex_r, pfx.has_rex);
+            return decode_modrm_rm(br, pfx, modrm, src_w, false, inst.ops[1]);
+        }
+        if (pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) {
+            uint8_t src_w = 16;
+            switch (op3) {
+            case 0x00u: inst.op = InstOp::Pshufb; break;
+            case 0x17u: inst.op = InstOp::Ptest; break;
+            case 0x21u: inst.op = InstOp::Pmovsxbd; src_w = 4; break;
+            case 0x23u: inst.op = InstOp::Pmovsxwd; src_w = 8; break;
+            case 0x29u: inst.op = InstOp::Pcmpeqq; break;
+            case 0x31u: inst.op = InstOp::Pmovzxbd; src_w = 4; break;
+            case 0x33u: inst.op = InstOp::Pmovzxwd; src_w = 8; break;
+            case 0x39u: inst.op = InstOp::Pminsd; break;
+            case 0x3Bu: inst.op = InstOp::Pminud; break;
+            case 0x3Du: inst.op = InstOp::Pmaxsd; break;
+            case 0x3Fu: inst.op = InstOp::Pmaxud; break;
+            case 0x40u: inst.op = InstOp::Pmulld; break;
+            default: return false;
+            }
+            inst.op_size = 16;
+            inst.op_count = 2;
+            inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+            return decode_modrm_rm(br, pfx, modrm, src_w, true, inst.ops[1]);
+        }
+        return false;
+    }
+
+    // 3-byte opcode escape 0F 3A (ROUND*, PBLENDW, PALIGNR, PEXTR*, PINSR*, INSERTPS)
     if (op2 == 0x3Au && pfx.has_66) {
         uint8_t op3 = 0;
         if (!br.read_u8(op3)) return false;
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
-        if (op3 == 0x0Eu) {
-            inst.op = InstOp::Pblendw;
-            inst.op_size = 16;
+        if (op3 == 0x08u || op3 == 0x09u || op3 == 0x0Au || op3 == 0x0Bu ||
+            op3 == 0x0Eu || op3 == 0x0Fu || op3 == 0x21u) {
+            uint8_t src_w = 16;
+            if (op3 == 0x08u) inst.op = InstOp::Roundps;
+            else if (op3 == 0x09u) inst.op = InstOp::Roundpd;
+            else if (op3 == 0x0Au) { inst.op = InstOp::Roundss; src_w = 4; }
+            else if (op3 == 0x0Bu) { inst.op = InstOp::Roundsd; src_w = 8; }
+            else if (op3 == 0x0Eu) inst.op = InstOp::Pblendw;
+            else if (op3 == 0x0Fu) inst.op = InstOp::Palignr;
+            else { inst.op = InstOp::Insertps; src_w = 4; }
+            inst.op_size = (src_w == 4 || src_w == 8) ? src_w : 16;
             inst.op_count = 3;
             inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
-            if (!decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1])) return false;
+            if (!decode_modrm_rm(br, pfx, modrm, src_w, true, inst.ops[1])) return false;
             uint8_t imm8 = 0;
             if (!br.read_u8(imm8)) return false;
             inst.ops[2] = make_imm(imm8, 1);
             return true;
         }
-        if (op3 == 0x16u && pfx.rex_w) {
-            inst.op = InstOp::Pextrq;
-            inst.op_size = 8;
+        if (op3 == 0x14u || op3 == 0x15u || op3 == 0x16u) {
+            const uint8_t dst_w = (op3 == 0x14u) ? 1 : (op3 == 0x15u ? 2 : (pfx.rex_w ? 8 : 4));
+            if (op3 == 0x14u) inst.op = InstOp::Pextrb;
+            else if (op3 == 0x15u) inst.op = InstOp::Pextrw;
+            else inst.op = pfx.rex_w ? InstOp::Pextrq : InstOp::Pextrd;
+            inst.op_size = dst_w;
             inst.op_count = 3;
-            if (!decode_modrm_rm(br, pfx, modrm, 8, false, inst.ops[0])) return false;
+            if (!decode_modrm_rm(br, pfx, modrm, dst_w, false, inst.ops[0])) return false;
+            if (inst.ops[0].kind == OperandKind::Reg && dst_w < 4) {
+                inst.ops[0].width_bytes = 4;
+                inst.ops[0].high_byte = false;
+            }
             inst.ops[1] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
             uint8_t imm8 = 0;
             if (!br.read_u8(imm8)) return false;
             inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
+        if (op3 == 0x20u || op3 == 0x22u) {
+            const uint8_t src_w = (op3 == 0x20u) ? 1 : (pfx.rex_w ? 8 : 4);
+            inst.op = (op3 == 0x20u) ? InstOp::Pinsrb : (pfx.rex_w ? InstOp::Pinsrq : InstOp::Pinsrd);
+            inst.op_size = src_w;
+            inst.op_count = 3;
+            inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+            if (!decode_modrm_rm(br, pfx, modrm, src_w, false, inst.ops[1])) return false;
+            if (inst.ops[1].kind == OperandKind::Reg && src_w < 4) {
+                inst.ops[1].width_bytes = 4;
+                inst.ops[1].high_byte = false;
+            }
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
+        return false;
+    }
+
+    return false;
+}
+
+bool decode_vex(ByteReader& br, uint8_t vex_opc, PrefixState base_pfx, DecodedInst& inst) {
+    uint8_t mmmmm = 1;
+    uint8_t R = 0, X = 0, B = 0, W = 0, vvvv = 0, L = 0, pp = 0;
+    if (vex_opc == 0xC5u) {
+        uint8_t b1 = 0;
+        if (!br.read_u8(b1)) return false;
+        R = (~b1 >> 7) & 1u;
+        vvvv = (~b1 >> 3) & 0xFu;
+        L = (b1 >> 2) & 1u;
+        pp = b1 & 3u;
+    } else {
+        uint8_t b1 = 0, b2 = 0;
+        if (!br.read_u8(b1) || !br.read_u8(b2)) return false;
+        R = (~b1 >> 7) & 1u;
+        X = (~b1 >> 6) & 1u;
+        B = (~b1 >> 5) & 1u;
+        mmmmm = b1 & 0x1Fu;
+        W = (b2 >> 7) & 1u;
+        vvvv = (~b2 >> 3) & 0xFu;
+        L = (b2 >> 2) & 1u;
+        pp = b2 & 3u;
+    }
+    uint8_t op = 0;
+    if (!br.read_u8(op)) return false;
+
+    inst.has_vex = true;
+    inst.vex_l = L;
+    const uint8_t vec_w = L ? 32u : 16u;
+
+    PrefixState pfx = base_pfx;
+    pfx.has_rex = true;
+    pfx.rex_w = W;
+    pfx.rex_r = R;
+    pfx.rex_x = X;
+    pfx.rex_b = B;
+    pfx.has_66 = (pp == 1u);
+    pfx.has_f3 = (pp == 2u);
+    pfx.has_f2 = (pp == 3u);
+
+    auto vec_reg = [&](uint8_t idx, uint8_t width) -> Operand {
+        return make_xmm(idx & 7u, width, (idx >> 3) & 1u);
+    };
+
+    if (mmmmm == 1u) {
+        if (op == 0x77u && pp == 0u) {
+            inst.op = L ? InstOp::Vzeroall : InstOp::Vzeroupper;
+            inst.op_size = vec_w;
+            inst.op_count = 0;
+            return true;
+        }
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        const uint8_t reg_idx = static_cast<uint8_t>(((modrm >> 3) & 7u) | (R << 3));
+
+        // Moves
+        if (op == 0x10u || op == 0x11u || op == 0x28u || op == 0x29u ||
+            op == 0x6Fu || op == 0x7Fu) {
+            const bool is_store = (op == 0x11u || op == 0x29u || op == 0x7Fu);
+            if ((op == 0x10u || op == 0x11u) && (pp == 2u || pp == 3u)) {
+                const uint8_t sw = (pp == 2u) ? 4u : 8u;
+                inst.op = (pp == 2u) ? InstOp::Vmovss : InstOp::Vmovsd;
+                inst.op_size = sw;
+                Operand rm{};
+                if (!decode_modrm_rm(br, pfx, modrm, sw, true, rm)) return false;
+                if (rm.kind == OperandKind::Xmm) {
+                    inst.op_count = 3;
+                    inst.ops[0] = vec_reg(is_store ? rm.reg : reg_idx, 16u);
+                    inst.ops[1] = vec_reg(vvvv, 16u);
+                    inst.ops[2] = is_store ? vec_reg(reg_idx, 16u) : rm;
+                } else {
+                    inst.op_count = 2;
+                    inst.ops[0] = is_store ? rm : vec_reg(reg_idx, 16u);
+                    inst.ops[1] = is_store ? vec_reg(reg_idx, sw) : rm;
+                }
+                return true;
+            }
+            if (op == 0x10u || op == 0x11u) inst.op = (pp == 1u) ? InstOp::Vmovupd : InstOp::Vmovups;
+            else if (op == 0x28u || op == 0x29u) inst.op = (pp == 1u) ? InstOp::Vmovapd : InstOp::Vmovaps;
+            else inst.op = (pp == 2u) ? InstOp::Vmovdqu : InstOp::Vmovdqa;
+            inst.op_size = vec_w;
+            inst.op_count = 2;
+            Operand reg_op = vec_reg(reg_idx, vec_w);
+            Operand rm_op{};
+            if (!decode_modrm_rm(br, pfx, modrm, vec_w, true, rm_op)) return false;
+            inst.ops[0] = is_store ? rm_op : reg_op;
+            inst.ops[1] = is_store ? reg_op : rm_op;
+            return true;
+        }
+        if ((op == 0x6Eu || op == 0x7Eu) && (pp == 1u || (op == 0x7Eu && pp == 2u))) {
+            const bool is_store = (op == 0x7Eu && pp == 1u);
+            const uint8_t w = (W || pp == 2u) ? 8u : 4u;
+            inst.op = (w == 8u) ? InstOp::Vmovq : InstOp::Vmovd;
+            inst.op_size = w;
+            inst.op_count = 2;
+            Operand rm_op{};
+            const bool rm_xmm = (pp == 2u);
+            if (!decode_modrm_rm(br, pfx, modrm, w, rm_xmm, rm_op)) return false;
+            inst.ops[0] = is_store ? rm_op : vec_reg(reg_idx, 16u);
+            inst.ops[1] = is_store ? vec_reg(reg_idx, w) : rm_op;
+            return true;
+        }
+        if (op == 0xD6u && pp == 1u) {
+            inst.op = InstOp::Vmovq;
+            inst.op_size = 8u;
+            inst.op_count = 2;
+            if (!decode_modrm_rm(br, pfx, modrm, 8u, true, inst.ops[0])) return false;
+            inst.ops[1] = vec_reg(reg_idx, 8u);
+            return true;
+        }
+        // Binary 3-op FP & logical & integer packed
+        struct Map0F { uint8_t opc; uint8_t pp; InstOp op; bool vec_only; };
+        static constexpr Map0F kBinMap[] = {
+            {0x54u, 0u, InstOp::Vandps, true}, {0x54u, 1u, InstOp::Vandpd, true},
+            {0x55u, 0u, InstOp::Vandnps, true}, {0x55u, 1u, InstOp::Vandnpd, true},
+            {0x56u, 0u, InstOp::Vorps, true}, {0x56u, 1u, InstOp::Vorpd, true},
+            {0x57u, 0u, InstOp::Vxorps, true}, {0x57u, 1u, InstOp::Vxorpd, true},
+            {0x58u, 0u, InstOp::Vaddps, true}, {0x58u, 1u, InstOp::Vaddpd, true},
+            {0x58u, 2u, InstOp::Vaddss, false}, {0x58u, 3u, InstOp::Vaddsd, false},
+            {0x59u, 0u, InstOp::Vmulps, true}, {0x59u, 1u, InstOp::Vmulpd, true},
+            {0x59u, 2u, InstOp::Vmulss, false}, {0x59u, 3u, InstOp::Vmulsd, false},
+            {0x5Cu, 0u, InstOp::Vsubps, true}, {0x5Cu, 1u, InstOp::Vsubpd, true},
+            {0x5Cu, 2u, InstOp::Vsubss, false}, {0x5Cu, 3u, InstOp::Vsubsd, false},
+            {0x5Du, 0u, InstOp::Vminps, true}, {0x5Du, 1u, InstOp::Vminpd, true},
+            {0x5Eu, 0u, InstOp::Vdivps, true}, {0x5Eu, 1u, InstOp::Vdivpd, true},
+            {0x5Eu, 2u, InstOp::Vdivss, false}, {0x5Eu, 3u, InstOp::Vdivsd, false},
+            {0x5Fu, 0u, InstOp::Vmaxps, true}, {0x5Fu, 1u, InstOp::Vmaxpd, true},
+            {0x60u, 1u, InstOp::Vpunpcklbw, true}, {0x61u, 1u, InstOp::Vpunpcklwd, true},
+            {0x62u, 1u, InstOp::Vpunpckldq, true}, {0x6Cu, 1u, InstOp::Vpunpcklqdq, true},
+            {0x68u, 1u, InstOp::Vpunpckhbw, true}, {0x69u, 1u, InstOp::Vpunpckhwd, true},
+            {0x6Au, 1u, InstOp::Vpunpckhdq, true}, {0x6Du, 1u, InstOp::Vpunpckhqdq, true},
+            {0x66u, 1u, InstOp::Vpcmpgtd, true},
+            {0x74u, 1u, InstOp::Vpcmpeqb, true}, {0x75u, 1u, InstOp::Vpcmpeqw, true},
+            {0x76u, 1u, InstOp::Vpcmpeqd, true},
+            {0xD4u, 1u, InstOp::Vpaddq, true}, {0xDBu, 1u, InstOp::Vpand, true},
+            {0xDFu, 1u, InstOp::Vpandn, true}, {0xEBu, 1u, InstOp::Vpor, true},
+            {0xEFu, 1u, InstOp::Vpxor, true},
+            {0xF8u, 1u, InstOp::Vpsubb, true}, {0xF9u, 1u, InstOp::Vpsubw, true},
+            {0xFAu, 1u, InstOp::Vpsubd, true}, {0xFBu, 1u, InstOp::Vpsubq, true},
+            {0xFCu, 1u, InstOp::Vpaddb, true}, {0xFDu, 1u, InstOp::Vpaddw, true},
+            {0xFEu, 1u, InstOp::Vpaddd, true},
+        };
+        for (const auto& m : kBinMap) {
+            if (m.opc == op && m.pp == pp) {
+                const uint8_t w = m.vec_only ? vec_w : ((pp == 2u) ? 4u : 8u);
+                inst.op = m.op;
+                inst.op_size = w;
+                inst.op_count = 3;
+                inst.ops[0] = vec_reg(reg_idx, vec_w);
+                inst.ops[1] = vec_reg(vvvv, vec_w);
+                return decode_modrm_rm(br, pfx, modrm, w, true, inst.ops[2]);
+            }
+        }
+        if (op == 0x51u) {
+            if (pp <= 1u) {
+                inst.op = (pp == 0u) ? InstOp::Vsqrtps : InstOp::Vsqrtpd;
+                inst.op_size = vec_w;
+                inst.op_count = 2;
+                inst.ops[0] = vec_reg(reg_idx, vec_w);
+                return decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[1]);
+            }
+            const uint8_t w = (pp == 2u) ? 4u : 8u;
+            inst.op = (pp == 2u) ? InstOp::Vsqrtss : InstOp::Vsqrtsd;
+            inst.op_size = w;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(reg_idx, 16u);
+            inst.ops[1] = vec_reg(vvvv, 16u);
+            return decode_modrm_rm(br, pfx, modrm, w, true, inst.ops[2]);
+        }
+        if (op == 0x70u && pp == 1u) {
+            inst.op = InstOp::Vpshufd;
+            inst.op_size = vec_w;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(reg_idx, vec_w);
+            if (!decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[1])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
+        if (op == 0xC6u && pp == 0u) {
+            inst.op = InstOp::Vshufps;
+            inst.op_size = vec_w;
+            inst.op_count = 4;
+            inst.ops[0] = vec_reg(reg_idx, vec_w);
+            inst.ops[1] = vec_reg(vvvv, vec_w);
+            if (!decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[2])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[3] = make_imm(imm8, 1);
+            return true;
+        }
+        if (op == 0xD7u && pp == 1u) {
+            inst.op = InstOp::Vpmovmskb;
+            inst.op_size = vec_w;
+            inst.op_count = 2;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, 4, R, true);
+            return decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[1]);
+        }
+        if ((op == 0x72u || op == 0x73u) && pp == 1u && (modrm & 0xC0u) == 0xC0u) {
+            const uint8_t reg_ext = (modrm >> 3) & 7u;
+            if (op == 0x72u) {
+                if (reg_ext == 2u) inst.op = InstOp::Vpsrld;
+                else if (reg_ext == 4u) inst.op = InstOp::Vpsrad;
+                else if (reg_ext == 6u) inst.op = InstOp::Vpslld;
+                else return false;
+            } else {
+                if (reg_ext == 2u) inst.op = InstOp::Vpsrlq;
+                else if (reg_ext == 6u) inst.op = InstOp::Vpsllq;
+                else return false;
+            }
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.op_size = vec_w;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(vvvv, vec_w);
+            inst.ops[1] = vec_reg(static_cast<uint8_t>((modrm & 7u) | (B << 3)), vec_w);
+            inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
+        if (op == 0x2Au && (pp == 2u || pp == 3u)) {
+            const uint8_t gpr_w = W ? 8u : 4u;
+            inst.op = (pp == 2u) ? InstOp::Vcvtsi2ss : InstOp::Vcvtsi2sd;
+            inst.op_size = gpr_w;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(reg_idx, 16u);
+            inst.ops[1] = vec_reg(vvvv, 16u);
+            return decode_modrm_rm(br, pfx, modrm, gpr_w, false, inst.ops[2]);
+        }
+        if (op == 0x2Cu && (pp == 2u || pp == 3u)) {
+            const uint8_t gpr_w = W ? 8u : 4u;
+            const uint8_t fp_w = (pp == 2u) ? 4u : 8u;
+            inst.op = (pp == 2u) ? InstOp::Vcvttss2si : InstOp::Vcvttsd2si;
+            inst.op_size = gpr_w;
+            inst.op_count = 2;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, gpr_w, R, true);
+            return decode_modrm_rm(br, pfx, modrm, fp_w, true, inst.ops[1]);
+        }
+        if (op == 0x5Au && (pp == 2u || pp == 3u)) {
+            const uint8_t src_w = (pp == 2u) ? 4u : 8u;
+            inst.op = (pp == 2u) ? InstOp::Vcvtss2sd : InstOp::Vcvtsd2ss;
+            inst.op_size = src_w;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(reg_idx, 16u);
+            inst.ops[1] = vec_reg(vvvv, 16u);
+            return decode_modrm_rm(br, pfx, modrm, src_w, true, inst.ops[2]);
+        }
+        if ((op == 0x2Eu || op == 0x2Fu) && pp <= 1u) {
+            const uint8_t fp_w = (pp == 0u) ? 4u : 8u;
+            inst.op = (pp == 0u) ? InstOp::Vucomiss : InstOp::Vucomisd;
+            inst.op_size = fp_w;
+            inst.op_count = 2;
+            inst.ops[0] = vec_reg(reg_idx, fp_w);
+            return decode_modrm_rm(br, pfx, modrm, fp_w, true, inst.ops[1]);
+        }
+        if (op == 0xE6u && pp == 2u) {
+            const uint8_t src_w = L ? 16u : 8u;
+            inst.op = InstOp::Vcvtdq2pd;
+            inst.op_size = vec_w;
+            inst.op_count = 2;
+            inst.ops[0] = vec_reg(reg_idx, vec_w);
+            return decode_modrm_rm(br, pfx, modrm, src_w, true, inst.ops[1]);
+        }
+        if (op == 0xE7u && pp == 1u) {
+            inst.op = InstOp::Vmovdqa;
+            inst.op_size = vec_w;
+            inst.op_count = 2;
+            if (!decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[0])) return false;
+            inst.ops[1] = vec_reg(reg_idx, vec_w);
+            return true;
+        }
+        return false;
+    }
+
+    if (mmmmm == 2u) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        const uint8_t reg_idx = static_cast<uint8_t>(((modrm >> 3) & 7u) | (R << 3));
+
+        // BMI1 / BMI2
+        if (op == 0xF2u && pp == 0u) {
+            const uint8_t w = W ? 8u : 4u;
+            inst.op = InstOp::Andn;
+            inst.op_size = w;
+            inst.op_count = 3;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, w, R, true);
+            inst.ops[1] = make_gpr(vvvv & 7u, w, (vvvv >> 3) & 1u, true);
+            return decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[2]);
+        }
+        if (op == 0xF3u && pp == 0u) {
+            const uint8_t sub = (modrm >> 3) & 7u;
+            if (sub == 1u) inst.op = InstOp::Blsr;
+            else if (sub == 2u) inst.op = InstOp::Blsmsk;
+            else if (sub == 3u) inst.op = InstOp::Blsi;
+            else return false;
+            const uint8_t w = W ? 8u : 4u;
+            inst.op_size = w;
+            inst.op_count = 2;
+            inst.ops[0] = make_gpr(vvvv & 7u, w, (vvvv >> 3) & 1u, true);
+            return decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[1]);
+        }
+        if (op == 0xF6u && pp == 3u) {
+            const uint8_t w = W ? 8u : 4u;
+            inst.op = InstOp::Mulx;
+            inst.op_size = w;
+            inst.op_count = 3;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, w, R, true);
+            inst.ops[1] = make_gpr(vvvv & 7u, w, (vvvv >> 3) & 1u, true);
+            return decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[2]);
+        }
+        if (op == 0xF7u && pp >= 1u) {
+            const uint8_t w = W ? 8u : 4u;
+            inst.op = (pp == 1u) ? InstOp::Shlx : (pp == 2u ? InstOp::Sarx : InstOp::Shrx);
+            inst.op_size = w;
+            inst.op_count = 3;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, w, R, true);
+            if (!decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[1])) return false;
+            inst.ops[2] = make_gpr(vvvv & 7u, w, (vvvv >> 3) & 1u, true);
+            return true;
+        }
+        if (pp != 1u) return false;
+
+        // AVX2 0F38 & FMA3
+        if (op == 0x00u || op == 0x29u || op == 0x36u || op == 0x40u) {
+            if (op == 0x00u) inst.op = InstOp::Vpshufb;
+            else if (op == 0x29u) inst.op = InstOp::Vpcmpeqq;
+            else if (op == 0x36u) { if (!L || W) return false; inst.op = InstOp::Vpermd; }
+            else inst.op = InstOp::Vpmulld;
+            inst.op_size = vec_w;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(reg_idx, vec_w);
+            inst.ops[1] = vec_reg(vvvv, vec_w);
+            return decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[2]);
+        }
+        if (op == 0x17u) {
+            inst.op = InstOp::Vptest;
+            inst.op_size = vec_w;
+            inst.op_count = 2;
+            inst.ops[0] = vec_reg(reg_idx, vec_w);
+            return decode_modrm_rm(br, pfx, modrm, vec_w, true, inst.ops[1]);
+        }
+        if (op == 0x18u || op == 0x19u || op == 0x58u || op == 0x59u || op == 0x78u) {
+            uint8_t sw = 4u;
+            if (op == 0x18u) { inst.op = InstOp::Vbroadcastss; sw = 4u; }
+            else if (op == 0x19u) { if (!L) return false; inst.op = InstOp::Vbroadcastsd; sw = 8u; }
+            else if (op == 0x58u) { inst.op = InstOp::Vpbroadcastd; sw = 4u; }
+            else if (op == 0x59u) { inst.op = InstOp::Vpbroadcastq; sw = 8u; }
+            else { inst.op = InstOp::Vpbroadcastb; sw = 1u; }
+            inst.op_size = vec_w;
+            inst.op_count = 2;
+            inst.ops[0] = vec_reg(reg_idx, vec_w);
+            return decode_modrm_rm(br, pfx, modrm, sw, true, inst.ops[1]);
+        }
+
+        // FMA3: 0x98/A8/B8 (packed), 0x99/A9/B9 (scalar), 0x9A/AA/BA (fmsub), 0x9C/AC/BC (fnmadd), 0x9E/AE/BE (fnmsub)
+        struct FmaMap { uint8_t opc; InstOp ps; InstOp pd; bool scalar; };
+        static constexpr FmaMap kFmaMap[] = {
+            {0x98u, InstOp::Vfmadd132ps, InstOp::Vfmadd132pd, false},
+            {0xA8u, InstOp::Vfmadd213ps, InstOp::Vfmadd213pd, false},
+            {0xB8u, InstOp::Vfmadd231ps, InstOp::Vfmadd231pd, false},
+            {0x99u, InstOp::Vfmadd132ss, InstOp::Vfmadd132sd, true},
+            {0xA9u, InstOp::Vfmadd213ss, InstOp::Vfmadd213sd, true},
+            {0xB9u, InstOp::Vfmadd231ss, InstOp::Vfmadd231sd, true},
+            {0x9Au, InstOp::Vfmsub132ps, InstOp::Vfmsub132pd, false},
+            {0xAAu, InstOp::Vfmsub213ps, InstOp::Vfmsub213pd, false},
+            {0xABu, InstOp::Vfmsub213ss, InstOp::Vfmsub213sd, true},
+            {0xBAu, InstOp::Vfmsub231ps, InstOp::Vfmsub231pd, false},
+            {0x9Cu, InstOp::Vfnmadd132ps, InstOp::Vfnmadd132pd, false},
+            {0xACu, InstOp::Vfnmadd213ps, InstOp::Vfnmadd213pd, false},
+            {0xBCu, InstOp::Vfnmadd231ps, InstOp::Vfnmadd231pd, false},
+            {0x9Eu, InstOp::Vfnmsub132ps, InstOp::Vfnmsub132pd, false},
+            {0xAEu, InstOp::Vfnmsub213ps, InstOp::Vfnmsub213pd, false},
+            {0xBEu, InstOp::Vfnmsub231ps, InstOp::Vfnmsub231pd, false},
+        };
+        for (const auto& f : kFmaMap) {
+            if (f.opc == op) {
+                const uint8_t w = f.scalar ? (W ? 8u : 4u) : vec_w;
+                inst.op = W ? f.pd : f.ps;
+                inst.op_size = w;
+                inst.op_count = 3;
+                inst.ops[0] = vec_reg(reg_idx, f.scalar ? 16u : vec_w);
+                inst.ops[1] = vec_reg(vvvv, f.scalar ? 16u : vec_w);
+                return decode_modrm_rm(br, pfx, modrm, w, true, inst.ops[2]);
+            }
+        }
+        return false;
+    }
+
+    if (mmmmm == 3u) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        const uint8_t reg_idx = static_cast<uint8_t>(((modrm >> 3) & 7u) | (R << 3));
+        if (op == 0xF0u && pp == 3u) {
+            const uint8_t w = W ? 8u : 4u;
+            inst.op = InstOp::Rorx;
+            inst.op_size = w;
+            inst.op_count = 3;
+            inst.ops[0] = make_gpr((modrm >> 3) & 7u, w, R, true);
+            if (!decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[1])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
+        if (op == 0x00u && pp == 1u && W && L) {
+            inst.op = InstOp::Vpermq;
+            inst.op_size = 32u;
+            inst.op_count = 3;
+            inst.ops[0] = vec_reg(reg_idx, 32u);
+            if (!decode_modrm_rm(br, pfx, modrm, 32u, true, inst.ops[1])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
+        if ((op == 0x06u || op == 0x46u) && pp == 1u && L) {
+            inst.op = (op == 0x06u) ? InstOp::Vperm2f128 : InstOp::Vperm2i128;
+            inst.op_size = 32u;
+            inst.op_count = 4;
+            inst.ops[0] = vec_reg(reg_idx, 32u);
+            inst.ops[1] = vec_reg(vvvv, 32u);
+            if (!decode_modrm_rm(br, pfx, modrm, 32u, true, inst.ops[2])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[3] = make_imm(imm8, 1);
+            return true;
+        }
+        if ((op == 0x18u || op == 0x38u) && pp == 1u && L) {
+            inst.op = InstOp::Vinsertf128;
+            inst.op_size = 32u;
+            inst.op_count = 4;
+            inst.ops[0] = vec_reg(reg_idx, 32u);
+            inst.ops[1] = vec_reg(vvvv, 32u);
+            if (!decode_modrm_rm(br, pfx, modrm, 16u, true, inst.ops[2])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[3] = make_imm(imm8, 1);
             return true;
         }
         return false;
@@ -778,7 +1316,10 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
     bool ok = false;
     const uint8_t reg_w = gp_op_size(pfx);
 
-    if (opc == 0x0Fu) {
+    if (!pfx.has_rex && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3 && !pfx.has_lock &&
+        (opc == 0xC4u || opc == 0xC5u)) {
+        ok = decode_vex(br, opc, pfx, inst);
+    } else if (opc == 0x0Fu) {
         ok = decode_two_byte_0f(br, pfx, inst);
     } else if ((opc & 0xC0u) == 0x00u && (opc & 0x07u) <= 5u) {
         // Primary ALU groups 00..3D
@@ -1172,6 +1713,45 @@ uint64_t defined_rflags_mask(const DecodedInst& inst) {
     case InstOp::Btc:
         // CF is set to old bit; ZF is unchanged
         return rflags::CF | rflags::ZF;
+    case InstOp::Ptest:
+    case InstOp::Vptest:
+        return rflags::ZF | rflags::CF | rflags::SF | rflags::OF | rflags::PF | rflags::AF;
+    case InstOp::Pshufb:
+    case InstOp::Pmulld:
+    case InstOp::Pcmpeqq:
+    case InstOp::Pminsd:
+    case InstOp::Pmaxsd:
+    case InstOp::Pminud:
+    case InstOp::Pmaxud:
+    case InstOp::Pmovsxbd:
+    case InstOp::Pmovsxwd:
+    case InstOp::Pmovzxbd:
+    case InstOp::Pmovzxwd:
+    case InstOp::Crc32:
+    case InstOp::Palignr:
+    case InstOp::Roundps:
+    case InstOp::Roundpd:
+    case InstOp::Roundss:
+    case InstOp::Roundsd:
+    case InstOp::Pextrb:
+    case InstOp::Pextrw:
+    case InstOp::Pextrd:
+    case InstOp::Pinsrb:
+    case InstOp::Pinsrd:
+    case InstOp::Pinsrq:
+    case InstOp::Insertps:
+    case InstOp::Shlx:
+    case InstOp::Sarx:
+    case InstOp::Shrx:
+    case InstOp::Rorx:
+    case InstOp::Mulx:
+        return 0ULL;
+    case InstOp::Andn:
+    case InstOp::Blsi:
+    case InstOp::Blsmsk:
+    case InstOp::Blsr:
+        // BMI1 defines CF, ZF, SF, OF (OF=0, CF set per op); PF/AF undefined
+        return rflags::CF | rflags::ZF | rflags::SF | rflags::OF;
     default:
         return rflags::ARITH_MASK;
     }
@@ -1318,10 +1898,184 @@ std::string_view op_name(InstOp op) {
     case InstOp::Punpckhbw: return "punpckhbw";
     case InstOp::Pshufhw: return "pshufhw";
     case InstOp::Punpcklqdq: return "punpcklqdq";
+    case InstOp::Punpckhqdq: return "punpckhqdq";
     case InstOp::Packssdw: return "packssdw";
+    case InstOp::Packsswb: return "packsswb";
+    case InstOp::Psllw: return "psllw";
+    case InstOp::Psrlw: return "psrlw";
+    case InstOp::Psraw: return "psraw";
+    case InstOp::Pslld: return "pslld";
+    case InstOp::Psrld: return "psrld";
+    case InstOp::Psrad: return "psrad";
     case InstOp::Pmovmskb: return "pmovmskb";
     case InstOp::Cpuid: return "cpuid";
     case InstOp::Rdtsc: return "rdtsc";
+    case InstOp::Xgetbv: return "xgetbv";
+    case InstOp::Pshufb: return "pshufb";
+    case InstOp::Pmulld: return "pmulld";
+    case InstOp::Ptest: return "ptest";
+    case InstOp::Pcmpeqq: return "pcmpeqq";
+    case InstOp::Pminsd: return "pminsd";
+    case InstOp::Pmaxsd: return "pmaxsd";
+    case InstOp::Pminud: return "pminud";
+    case InstOp::Pmaxud: return "pmaxud";
+    case InstOp::Pmovsxbd: return "pmovsxbd";
+    case InstOp::Pmovsxwd: return "pmovsxwd";
+    case InstOp::Pmovzxbd: return "pmovzxbd";
+    case InstOp::Pmovzxwd: return "pmovzxwd";
+    case InstOp::Crc32: return "crc32";
+    case InstOp::Palignr: return "palignr";
+    case InstOp::Roundps: return "roundps";
+    case InstOp::Roundpd: return "roundpd";
+    case InstOp::Roundss: return "roundss";
+    case InstOp::Roundsd: return "roundsd";
+    case InstOp::Pextrb: return "pextrb";
+    case InstOp::Pextrw: return "pextrw";
+    case InstOp::Pextrd: return "pextrd";
+    case InstOp::Pinsrb: return "pinsrb";
+    case InstOp::Pinsrd: return "pinsrd";
+    case InstOp::Pinsrq: return "pinsrq";
+    case InstOp::Insertps: return "insertps";
+    case InstOp::Vzeroupper: return "vzeroupper";
+    case InstOp::Vzeroall: return "vzeroall";
+    case InstOp::Vmovaps: return "vmovaps";
+    case InstOp::Vmovups: return "vmovups";
+    case InstOp::Vmovapd: return "vmovapd";
+    case InstOp::Vmovupd: return "vmovupd";
+    case InstOp::Vmovdqa: return "vmovdqa";
+    case InstOp::Vmovdqu: return "vmovdqu";
+    case InstOp::Vmovss: return "vmovss";
+    case InstOp::Vmovsd: return "vmovsd";
+    case InstOp::Vmovd: return "vmovd";
+    case InstOp::Vmovq: return "vmovq";
+    case InstOp::Vbroadcastss: return "vbroadcastss";
+    case InstOp::Vbroadcastsd: return "vbroadcastsd";
+    case InstOp::Vpbroadcastb: return "vpbroadcastb";
+    case InstOp::Vpbroadcastd: return "vpbroadcastd";
+    case InstOp::Vpbroadcastq: return "vpbroadcastq";
+    case InstOp::Vaddps: return "vaddps";
+    case InstOp::Vaddpd: return "vaddpd";
+    case InstOp::Vaddss: return "vaddss";
+    case InstOp::Vaddsd: return "vaddsd";
+    case InstOp::Vsubps: return "vsubps";
+    case InstOp::Vsubpd: return "vsubpd";
+    case InstOp::Vsubss: return "vsubss";
+    case InstOp::Vsubsd: return "vsubsd";
+    case InstOp::Vmulps: return "vmulps";
+    case InstOp::Vmulpd: return "vmulpd";
+    case InstOp::Vmulss: return "vmulss";
+    case InstOp::Vmulsd: return "vmulsd";
+    case InstOp::Vdivps: return "vdivps";
+    case InstOp::Vdivpd: return "vdivpd";
+    case InstOp::Vdivss: return "vdivss";
+    case InstOp::Vdivsd: return "vdivsd";
+    case InstOp::Vsqrtps: return "vsqrtps";
+    case InstOp::Vsqrtpd: return "vsqrtpd";
+    case InstOp::Vsqrtss: return "vsqrtss";
+    case InstOp::Vsqrtsd: return "vsqrtsd";
+    case InstOp::Vminps: return "vminps";
+    case InstOp::Vminpd: return "vminpd";
+    case InstOp::Vmaxps: return "vmaxps";
+    case InstOp::Vmaxpd: return "vmaxpd";
+    case InstOp::Vxorps: return "vxorps";
+    case InstOp::Vxorpd: return "vxorpd";
+    case InstOp::Vandps: return "vandps";
+    case InstOp::Vandpd: return "vandpd";
+    case InstOp::Vandnps: return "vandnps";
+    case InstOp::Vandnpd: return "vandnpd";
+    case InstOp::Vorps: return "vorps";
+    case InstOp::Vorpd: return "vorpd";
+    case InstOp::Vshufps: return "vshufps";
+    case InstOp::Vperm2f128: return "vperm2f128";
+    case InstOp::Vperm2i128: return "vperm2i128";
+    case InstOp::Vinsertf128: return "vinsertf128";
+    case InstOp::Vpermd: return "vpermd";
+    case InstOp::Vpermq: return "vpermq";
+    case InstOp::Vpxor: return "vpxor";
+    case InstOp::Vpand: return "vpand";
+    case InstOp::Vpandn: return "vpandn";
+    case InstOp::Vpor: return "vpor";
+    case InstOp::Vpaddb: return "vpaddb";
+    case InstOp::Vpaddw: return "vpaddw";
+    case InstOp::Vpaddd: return "vpaddd";
+    case InstOp::Vpaddq: return "vpaddq";
+    case InstOp::Vpsubb: return "vpsubb";
+    case InstOp::Vpsubw: return "vpsubw";
+    case InstOp::Vpsubd: return "vpsubd";
+    case InstOp::Vpsubq: return "vpsubq";
+    case InstOp::Vpmulld: return "vpmulld";
+    case InstOp::Vpcmpeqb: return "vpcmpeqb";
+    case InstOp::Vpcmpeqw: return "vpcmpeqw";
+    case InstOp::Vpcmpeqd: return "vpcmpeqd";
+    case InstOp::Vpcmpeqq: return "vpcmpeqq";
+    case InstOp::Vpcmpgtd: return "vpcmpgtd";
+    case InstOp::Vpmovmskb: return "vpmovmskb";
+    case InstOp::Vpshufb: return "vpshufb";
+    case InstOp::Vpshufd: return "vpshufd";
+    case InstOp::Vpunpcklbw: return "vpunpcklbw";
+    case InstOp::Vpunpcklwd: return "vpunpcklwd";
+    case InstOp::Vpunpckldq: return "vpunpckldq";
+    case InstOp::Vpunpcklqdq: return "vpunpcklqdq";
+    case InstOp::Vpunpckhbw: return "vpunpckhbw";
+    case InstOp::Vpunpckhwd: return "vpunpckhwd";
+    case InstOp::Vpunpckhdq: return "vpunpckhdq";
+    case InstOp::Vpunpckhqdq: return "vpunpckhqdq";
+    case InstOp::Vpslld: return "vpslld";
+    case InstOp::Vpsllq: return "vpsllq";
+    case InstOp::Vpsrld: return "vpsrld";
+    case InstOp::Vpsrlq: return "vpsrlq";
+    case InstOp::Vpsrad: return "vpsrad";
+    case InstOp::Vptest: return "vptest";
+    case InstOp::Vcvtsi2ss: return "vcvtsi2ss";
+    case InstOp::Vcvtsi2sd: return "vcvtsi2sd";
+    case InstOp::Vcvttss2si: return "vcvttss2si";
+    case InstOp::Vcvttsd2si: return "vcvttsd2si";
+    case InstOp::Vcvtss2sd: return "vcvtss2sd";
+    case InstOp::Vcvtsd2ss: return "vcvtsd2ss";
+    case InstOp::Vcvtdq2pd: return "vcvtdq2pd";
+    case InstOp::Vucomiss: return "vucomiss";
+    case InstOp::Vucomisd: return "vucomisd";
+    case InstOp::Vfmadd132ps: return "vfmadd132ps";
+    case InstOp::Vfmadd213ps: return "vfmadd213ps";
+    case InstOp::Vfmadd231ps: return "vfmadd231ps";
+    case InstOp::Vfmadd132pd: return "vfmadd132pd";
+    case InstOp::Vfmadd213pd: return "vfmadd213pd";
+    case InstOp::Vfmadd231pd: return "vfmadd231pd";
+    case InstOp::Vfmadd132ss: return "vfmadd132ss";
+    case InstOp::Vfmadd213ss: return "vfmadd213ss";
+    case InstOp::Vfmadd231ss: return "vfmadd231ss";
+    case InstOp::Vfmadd132sd: return "vfmadd132sd";
+    case InstOp::Vfmadd213sd: return "vfmadd213sd";
+    case InstOp::Vfmadd231sd: return "vfmadd231sd";
+    case InstOp::Vfmsub132ps: return "vfmsub132ps";
+    case InstOp::Vfmsub213ps: return "vfmsub213ps";
+    case InstOp::Vfmsub231ps: return "vfmsub231ps";
+    case InstOp::Vfmsub132pd: return "vfmsub132pd";
+    case InstOp::Vfmsub213pd: return "vfmsub213pd";
+    case InstOp::Vfmsub231pd: return "vfmsub231pd";
+    case InstOp::Vfmsub213ss: return "vfmsub213ss";
+    case InstOp::Vfmsub213sd: return "vfmsub213sd";
+    case InstOp::Vfnmadd132ps: return "vfnmadd132ps";
+    case InstOp::Vfnmadd213ps: return "vfnmadd213ps";
+    case InstOp::Vfnmadd231ps: return "vfnmadd231ps";
+    case InstOp::Vfnmadd132pd: return "vfnmadd132pd";
+    case InstOp::Vfnmadd213pd: return "vfnmadd213pd";
+    case InstOp::Vfnmadd231pd: return "vfnmadd231pd";
+    case InstOp::Vfnmsub132ps: return "vfnmsub132ps";
+    case InstOp::Vfnmsub213ps: return "vfnmsub213ps";
+    case InstOp::Vfnmsub231ps: return "vfnmsub231ps";
+    case InstOp::Vfnmsub132pd: return "vfnmsub132pd";
+    case InstOp::Vfnmsub213pd: return "vfnmsub213pd";
+    case InstOp::Vfnmsub231pd: return "vfnmsub231pd";
+    case InstOp::Andn: return "andn";
+    case InstOp::Blsi: return "blsi";
+    case InstOp::Blsmsk: return "blsmsk";
+    case InstOp::Blsr: return "blsr";
+    case InstOp::Shlx: return "shlx";
+    case InstOp::Sarx: return "sarx";
+    case InstOp::Shrx: return "shrx";
+    case InstOp::Rorx: return "rorx";
+    case InstOp::Mulx: return "mulx";
     }
     return "unknown";
 }
