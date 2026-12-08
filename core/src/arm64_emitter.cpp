@@ -80,6 +80,13 @@ void Arm64Emitter::mov_imm64(A64Reg rd, uint64_t val) {
     if ((val >> 48) & 0xFFFFu) movk(true, rd, static_cast<uint16_t>((val >> 48) & 0xFFFFu), 3);
 }
 
+void Arm64Emitter::mov_imm64_fixed4(A64Reg rd, uint64_t val) {
+    movz(true, rd, static_cast<uint16_t>(val & 0xFFFFu), 0);
+    movk(true, rd, static_cast<uint16_t>((val >> 16) & 0xFFFFu), 1);
+    movk(true, rd, static_cast<uint16_t>((val >> 32) & 0xFFFFu), 2);
+    movk(true, rd, static_cast<uint16_t>((val >> 48) & 0xFFFFu), 3);
+}
+
 void Arm64Emitter::mov_reg(bool is64, A64Reg rd, A64Reg rm) {
     // ORR Rd, XZR, Rm
     orr_reg(is64, rd, A64Reg::XZR_SP, rm);
@@ -97,10 +104,26 @@ void Arm64Emitter::sub_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12, bool
     emit(sf | 0x51000000u | (static_cast<uint32_t>(imm12 & 0xFFFu) << 10) | (rnum(rn) << 5) | rnum(rd));
 }
 
+void Arm64Emitter::adds_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12) {
+    const uint32_t sf = is64 ? (1u << 31) : 0u;
+    emit(sf | 0x31000000u | (static_cast<uint32_t>(imm12 & 0xFFFu) << 10) | (rnum(rn) << 5) | rnum(rd));
+}
+
+void Arm64Emitter::subs_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12) {
+    const uint32_t sf = is64 ? (1u << 31) : 0u;
+    emit(sf | 0x71000000u | (static_cast<uint32_t>(imm12 & 0xFFFu) << 10) | (rnum(rn) << 5) | rnum(rd));
+}
+
 void Arm64Emitter::add_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags) {
     const uint32_t sf = is64 ? (1u << 31) : 0u;
     const uint32_t s = set_flags ? (1u << 29) : 0u;
     emit(sf | s | 0x0B000000u | (rnum(rm) << 16) | (rnum(rn) << 5) | rnum(rd));
+}
+
+void Arm64Emitter::add_reg_lsl(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, uint8_t shift) {
+    const uint32_t sf = is64 ? (1u << 31) : 0u;
+    emit(sf | 0x0B000000u | (rnum(rm) << 16) | ((static_cast<uint32_t>(shift) & 63u) << 10) |
+         (rnum(rn) << 5) | rnum(rd));
 }
 
 void Arm64Emitter::sub_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags) {
@@ -134,6 +157,13 @@ void Arm64Emitter::and_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_
     const uint32_t sf = is64 ? (1u << 31) : 0u;
     const uint32_t opc = set_flags ? (0b11u << 29) : 0u;
     emit(sf | opc | 0x0A000000u | (rnum(rm) << 16) | (rnum(rn) << 5) | rnum(rd));
+}
+
+void Arm64Emitter::and_imm_lowbits(bool is64, A64Reg rd, A64Reg rn, uint8_t low_bits) {
+    const uint32_t sf = is64 ? (1u << 31) : 0u;
+    const uint32_t n = is64 ? (1u << 22) : 0u;
+    const uint32_t imms = static_cast<uint32_t>(low_bits - 1u) & 0x3Fu;
+    emit(sf | n | 0x12000000u | (imms << 10) | (rnum(rn) << 5) | rnum(rd));
 }
 
 void Arm64Emitter::orr_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm) {
@@ -281,6 +311,28 @@ void Arm64Emitter::str_uoff(uint8_t size_bytes, A64Reg rt, A64Reg rn, uint32_t b
     emit((sz << 30) | 0x39000000u | (imm12 << 10) | (rnum(rn) << 5) | rnum(rt));
 }
 
+void Arm64Emitter::ldur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    const uint32_t imm9 = static_cast<uint32_t>(simm9) & 0x1FFu;
+    emit((sz << 30) | 0x38400000u | (imm9 << 12) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::stur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    const uint32_t imm9 = static_cast<uint32_t>(simm9) & 0x1FFu;
+    emit((sz << 30) | 0x38000000u | (imm9 << 12) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::ldp_x(A64Reg rt1, A64Reg rt2, A64Reg rn, int32_t byte_offset) {
+    const uint32_t imm7 = static_cast<uint32_t>(byte_offset / 8) & 0x7Fu;
+    emit(0xA9400000u | (imm7 << 15) | (rnum(rt2) << 10) | (rnum(rn) << 5) | rnum(rt1));
+}
+
+void Arm64Emitter::stp_x(A64Reg rt1, A64Reg rt2, A64Reg rn, int32_t byte_offset) {
+    const uint32_t imm7 = static_cast<uint32_t>(byte_offset / 8) & 0x7Fu;
+    emit(0xA9000000u | (imm7 << 15) | (rnum(rt2) << 10) | (rnum(rn) << 5) | rnum(rt1));
+}
+
 void Arm64Emitter::ldr_uxtw(uint8_t size_bytes, A64Reg rt, A64Reg r_base, A64Reg w_ea) {
     const uint32_t sz = enc_size_bits(size_bytes);
     // option = 0b010 (UXTW), S = 0
@@ -301,6 +353,18 @@ void Arm64Emitter::ldr_reg_x(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm
 void Arm64Emitter::str_reg_x(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm) {
     const uint32_t sz = enc_size_bits(size_bytes);
     emit((sz << 30) | 0x38206800u | (rnum(rm) << 16) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::ldr_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm, bool scale) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    const uint32_t s = scale ? (1u << 12) : 0u;
+    emit((sz << 30) | 0x38606800u | (rnum(rm) << 16) | s | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::str_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm, bool scale) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    const uint32_t s = scale ? (1u << 12) : 0u;
+    emit((sz << 30) | 0x38206800u | (rnum(rm) << 16) | s | (rnum(rn) << 5) | rnum(rt));
 }
 
 void Arm64Emitter::ldapur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9) {
@@ -373,6 +437,102 @@ void Arm64Emitter::ldr_q_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset) {
 void Arm64Emitter::str_q_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset) {
     const uint32_t imm12 = (byte_offset / 16u) & 0xFFFu;
     emit(0x3D800000u | (imm12 << 10) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::ldur_q(uint8_t vt, A64Reg rn, int16_t simm9) {
+    const uint32_t imm9 = static_cast<uint32_t>(simm9) & 0x1FFu;
+    emit(0x3CC00000u | (imm9 << 12) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::stur_q(uint8_t vt, A64Reg rn, int16_t simm9) {
+    const uint32_t imm9 = static_cast<uint32_t>(simm9) & 0x1FFu;
+    emit(0x3C800000u | (imm9 << 12) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::ldr_q_reg(uint8_t vt, A64Reg rn, A64Reg rm, bool scale) {
+    const uint32_t s = scale ? (1u << 12) : 0u;
+    emit(0x3CE06800u | (rnum(rm) << 16) | s | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::str_q_reg(uint8_t vt, A64Reg rn, A64Reg rm, bool scale) {
+    const uint32_t s = scale ? (1u << 12) : 0u;
+    emit(0x3CA06800u | (rnum(rm) << 16) | s | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::ldr_s_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset) {
+    const uint32_t imm12 = (byte_offset / 4u) & 0xFFFu;
+    emit(0xBD400000u | (imm12 << 10) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::str_s_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset) {
+    const uint32_t imm12 = (byte_offset / 4u) & 0xFFFu;
+    emit(0xBD000000u | (imm12 << 10) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::ldr_d_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset) {
+    const uint32_t imm12 = (byte_offset / 8u) & 0xFFFu;
+    emit(0xFD400000u | (imm12 << 10) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+void Arm64Emitter::str_d_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset) {
+    const uint32_t imm12 = (byte_offset / 8u) & 0xFFFu;
+    emit(0xFD000000u | (imm12 << 10) | (rnum(rn) << 5) | static_cast<uint32_t>(vt & 31u));
+}
+
+namespace {
+inline uint32_t neon_3op(uint32_t base, uint8_t vd, uint8_t vn, uint8_t vm) {
+    return base | (static_cast<uint32_t>(vm & 31u) << 16) |
+           (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u);
+}
+}  // namespace
+
+void Arm64Emitter::fadd_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4E20D400u, vd, vn, vm)); }
+void Arm64Emitter::fsub_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EA0D400u, vd, vn, vm)); }
+void Arm64Emitter::fmul_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6E20DC00u, vd, vn, vm)); }
+void Arm64Emitter::fdiv_4s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6E20FC00u, vd, vn, vm)); }
+
+void Arm64Emitter::fadd_2d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4E60D400u, vd, vn, vm)); }
+void Arm64Emitter::fsub_2d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EE0D400u, vd, vn, vm)); }
+void Arm64Emitter::fmul_2d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6E60DC00u, vd, vn, vm)); }
+void Arm64Emitter::fdiv_2d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6E60FC00u, vd, vn, vm)); }
+
+void Arm64Emitter::fadd_s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E202800u, vd, vn, vm)); }
+void Arm64Emitter::fsub_s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E203800u, vd, vn, vm)); }
+void Arm64Emitter::fmul_s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E200800u, vd, vn, vm)); }
+void Arm64Emitter::fdiv_s(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E201800u, vd, vn, vm)); }
+
+void Arm64Emitter::fadd_d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E602800u, vd, vn, vm)); }
+void Arm64Emitter::fsub_d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E603800u, vd, vn, vm)); }
+void Arm64Emitter::fmul_d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E600800u, vd, vn, vm)); }
+void Arm64Emitter::fdiv_d(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x1E601800u, vd, vn, vm)); }
+
+void Arm64Emitter::orr_16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4EA01C00u, vd, vn, vm)); }
+void Arm64Emitter::eor_16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x6E201C00u, vd, vn, vm)); }
+void Arm64Emitter::and_16b(uint8_t vd, uint8_t vn, uint8_t vm) { emit(neon_3op(0x4E201C00u, vd, vn, vm)); }
+
+void Arm64Emitter::dup_4s_elem(uint8_t vd, uint8_t vn, uint8_t elem_idx) {
+    emit(0x4E040400u | ((static_cast<uint32_t>(elem_idx) & 3u) << 19) |
+         (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::dup_2d_0(uint8_t vd, uint8_t vn) {
+    emit(0x4E080400u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::fmov_s_to_w(A64Reg rd, uint8_t vn) {
+    emit(0x1E260000u | (static_cast<uint32_t>(vn & 31u) << 5) | rnum(rd));
+}
+
+void Arm64Emitter::fmov_w_to_s(uint8_t vd, A64Reg rn) {
+    emit(0x1E270000u | (rnum(rn) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::ins_s0(uint8_t vd, uint8_t vn) {
+    emit(0x6E040400u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::ins_d0(uint8_t vd, uint8_t vn) {
+    emit(0x6E080400u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
 }
 
 void Arm64Emitter::b(Label& lbl) {

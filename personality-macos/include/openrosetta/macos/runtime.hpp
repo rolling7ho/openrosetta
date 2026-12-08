@@ -1,11 +1,13 @@
 #pragma once
 
-// Spec: ADR-003 (Dual-Tier Execution Engine) & ADR-006 (Personality A macOS Mach-O Host)
+// Spec: ADR-003 (Dual-Tier + Relocatable .oroa AOT Execution Engine) & ADR-006 (Personality A macOS Host)
 
+#include "openrosetta/core/aot_cache.hpp"
 #include "openrosetta/core/cpu_state.hpp"
 #include "openrosetta/core/jit_arena.hpp"
 #include "openrosetta/core/ssa_ir.hpp"
 #include "openrosetta/core/tier1_compiler.hpp"
+#include "openrosetta/core/tier2_compiler.hpp"
 #include "openrosetta/macos/abi_bridge.hpp"
 #include "openrosetta/macos/darwin_syscalls.hpp"
 #include "openrosetta/macos/macho_loader.hpp"
@@ -21,15 +23,24 @@ namespace openrosetta::macos {
 struct RuntimeConfig {
     bool tier0_only = false;
     bool enable_tso = true;
+    bool enable_tier2 = true;
+    uint32_t tier2_promote_threshold = 4u;
+    std::string aot_cache_path;
+    bool aot_build_if_missing = true;
     size_t jit_arena_bytes = 16u * 1024u * 1024u;
 };
 
 struct RuntimeStats {
     uint64_t tier1_entries = 0;
+    uint64_t tier2_entries = 0;
     uint64_t tier0_steps = 0;
     uint64_t syscalls = 0;
     uint64_t thunks = 0;
     uint64_t blocks_compiled = 0;
+    uint64_t tier2_blocks_compiled = 0;
+    uint64_t aot_units_loaded = 0;
+    uint64_t aot_build_us = 0;
+    uint64_t aot_load_us = 0;
     uint64_t mem_ops_elided_stack = 0;
     uint64_t mem_ops_elided_const = 0;
     uint64_t dead_flags_eliminated = 0;
@@ -55,6 +66,7 @@ public:
     const LoadedProgram& program() const { return program_; }
 
 private:
+    core::ElisionConfig make_elision_config(uint64_t rip) const;
     bool execute_loop(core::CPUState& state, uint64_t stop_rip);
 
     RuntimeConfig cfg_;
@@ -62,11 +74,14 @@ private:
     core::JitArena jit_arena_;
     core::JitArena reverse_arena_;
     core::Tier1Compiler tier1_;
+    core::Tier2Compiler tier2_;
     DarwinSyscallDispatcher syscalls_;
     AbiBridge abi_;
     RuntimeStats stats_{};
 
     std::unordered_map<uint64_t, core::CompiledUnit> jit_cache_;
+    std::unordered_map<uint64_t, core::CompiledUnit> tier2_cache_;
+    std::unordered_map<uint64_t, uint32_t> tier1_hits_;
     std::unordered_set<uint64_t> tier0_fallback_rips_;
     std::vector<uint8_t> guest_stack_;
     core::CPUState main_state_{};

@@ -19,6 +19,9 @@ add_library(openrosetta_core STATIC
     core/src/arm64_emitter.cpp
     core/src/jit_arena.cpp
     core/src/tier1_compiler.cpp
+    core/src/tier2_compiler.cpp
+    core/src/aot_cache.cpp
+    core/src/smc_guard.cpp
     core/src/jit_trampoline_arm64.S
 )
 
@@ -55,6 +58,7 @@ target_link_libraries(openrosetta_macos PUBLIC
     "-framework CoreFoundation"
     "-framework CoreGraphics"
     "-framework Foundation"
+    "-framework AppKit"
 )
 
 target_compile_options(openrosetta_macos PRIVATE
@@ -79,6 +83,7 @@ add_test(
             ${CMAKE_CURRENT_SOURCE_DIR}/personality-macos
             ${CMAKE_CURRENT_SOURCE_DIR}/tests
             ${CMAKE_CURRENT_SOURCE_DIR}/tools
+            ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks
 )
 
 # 2. x86_64 Decoder unit tests
@@ -127,10 +132,12 @@ file(WRITE "${HOST_APP_DIR}/Contents/Info.plist"
 "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
 "<plist version=\"1.0\"><dict>"
+"<key>CFBundleExecutable</key><string>OpenRosettaHost</string>"
 "<key>CFBundleIdentifier</key><string>com.openrosetta.host</string>"
 "<key>CFBundleName</key><string>OpenRosettaHost</string>"
 "<key>CFBundlePackageType</key><string>APPL</string>"
 "<key>CFBundleVersion</key><string>1</string>"
+"<key>NSPrincipalClass</key><string>NSApplication</string>"
 "</dict></plist>\n")
 
 add_executable(test_macho_and_unwind tests/test_macho_and_unwind.cpp)
@@ -157,7 +164,26 @@ if(NOT OPENROSETTA_ASAN)
     )
     add_test(NAME test_tso_litmus COMMAND test_tso_litmus)
 
-    # 8. OpenRosetta native arm64 CLI runner (Personality A)
+    # 7.5 Tier-2 Optimizing Compiler + Relocatable .oroa AOT Cache tests
+    add_executable(test_tier2_aot tests/test_tier2_aot.cpp)
+    target_link_libraries(test_tier2_aot PRIVATE openrosetta_core)
+    target_compile_options(test_tier2_aot PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_tier2_aot POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_tier2_aot>
+    )
+    add_test(NAME test_tier2_aot
+             COMMAND test_tier2_aot --golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/x86_64_oracle_v1.bin)
+
+    # 7.6 16 KiB PROT_READ Self-Modifying Code (SMC) Coherency Guard tests
+    add_executable(test_smc_guard tests/test_smc_guard.cpp)
+    target_link_libraries(test_smc_guard PRIVATE openrosetta_core)
+    target_compile_options(test_smc_guard PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_smc_guard POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_smc_guard>
+    )
+    add_test(NAME test_smc_guard COMMAND test_smc_guard)
+
+    # 8. OpenRosetta native arm64 CLI runner & Thin AppKit Host bundle (Personality A)
     add_executable(openrosetta tools/openrosetta_cli.cpp)
     target_link_libraries(openrosetta PRIVATE openrosetta_macos)
     target_compile_options(openrosetta PRIVATE -Wall -Wextra -Werror)
@@ -165,11 +191,22 @@ if(NOT OPENROSETTA_ASAN)
         COMMAND codesign -f -s - $<TARGET_FILE:openrosetta>
     )
 
-    # 9. Real compiled -arch x86_64 guest artifacts + Phase 1B end-to-end suites
+    add_executable(OpenRosettaHost tools/openrosetta_cli.cpp)
+    target_link_libraries(OpenRosettaHost PRIVATE openrosetta_macos)
+    target_compile_options(OpenRosettaHost PRIVATE -Wall -Wextra -Werror)
+    set_target_properties(OpenRosettaHost PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${HOST_APP_DIR}/Contents/MacOS"
+    )
+    add_custom_command(TARGET OpenRosettaHost POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:OpenRosettaHost>
+    )
+
+    # 9. Real compiled -arch x86_64 guest artifacts + Phase 1B / 1B-2 end-to-end suites
     set(GUEST_LIB_X86 "${CMAKE_CURRENT_BINARY_DIR}/libguest_math_x86_64.dylib")
     set(GUEST_CLI_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_cli_x86_64")
     set(GUEST_CLI_LEGACY_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_cli_legacy_x86_64")
     set(GUEST_OBJC_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_objc_x86_64")
+    set(GUEST_APPKIT_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_appkit_x86_64")
     set(GUEST_SPAWN_PARENT_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_spawn_parent_x86_64")
     set(GUEST_SPAWN_CHILD_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_spawn_child_x86_64")
     set(NATIVE_GRANDCHILD_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/native_grandchild_arm64")
@@ -211,6 +248,15 @@ if(NOT OPENROSETTA_ASAN)
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_objc.m
     )
     add_custom_command(
+        OUTPUT ${GUEST_APPKIT_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -fobjc-arc -Wall -Wextra -Werror
+                -framework Foundation -framework AppKit
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_appkit.m
+                -o ${GUEST_APPKIT_X86}
+        COMMAND codesign -f -s - ${GUEST_APPKIT_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_appkit.m
+    )
+    add_custom_command(
         OUTPUT ${GUEST_SPAWN_PARENT_X86}
         COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_spawn_parent.c
@@ -234,9 +280,19 @@ if(NOT OPENROSETTA_ASAN)
         COMMAND codesign -f -s - ${NATIVE_GRANDCHILD_ARM64}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/native_grandchild.c
     )
+    set(BENCH_KERNELS_X86 "${CMAKE_CURRENT_BINARY_DIR}/bench_kernels_x86_64")
+    add_custom_command(
+        OUTPUT ${BENCH_KERNELS_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_kernels_x86_64.c
+                -o ${BENCH_KERNELS_X86}
+        COMMAND codesign -f -s - ${BENCH_KERNELS_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_kernels_x86_64.c
+    )
     add_custom_target(phase1b_guests ALL DEPENDS
-        ${GUEST_LIB_X86} ${GUEST_CLI_X86} ${GUEST_CLI_LEGACY_X86} ${GUEST_OBJC_X86}
+        ${GUEST_LIB_X86} ${GUEST_CLI_X86} ${GUEST_CLI_LEGACY_X86} ${GUEST_OBJC_X86} ${GUEST_APPKIT_X86}
         ${GUEST_SPAWN_PARENT_X86} ${GUEST_SPAWN_CHILD_X86} ${NATIVE_GRANDCHILD_ARM64}
+        ${BENCH_KERNELS_X86}
     )
 
     add_executable(test_personality_macos_cli tests/test_personality_macos_cli.cpp)
@@ -253,6 +309,15 @@ if(NOT OPENROSETTA_ASAN)
     add_dependencies(test_personality_macos_objc openrosetta phase1b_guests)
     add_test(NAME test_personality_macos_objc
              COMMAND test_personality_macos_objc $<TARGET_FILE:openrosetta> ${GUEST_OBJC_X86})
+
+    add_executable(test_personality_macos_appkit tests/test_personality_macos_appkit.mm)
+    target_link_libraries(test_personality_macos_appkit PRIVATE openrosetta_macos)
+    target_compile_options(test_personality_macos_appkit PRIVATE
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter>
+    )
+    add_dependencies(test_personality_macos_appkit OpenRosettaHost phase1b_guests)
+    add_test(NAME test_personality_macos_appkit
+             COMMAND test_personality_macos_appkit $<TARGET_FILE:OpenRosettaHost> ${GUEST_APPKIT_X86})
 
     add_executable(test_personality_macos_spawn tests/test_personality_macos_spawn.cpp)
     target_compile_options(test_personality_macos_spawn PRIVATE -Wall -Wextra -Werror)

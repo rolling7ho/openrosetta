@@ -131,6 +131,16 @@ enum class InstOp : uint16_t {
     MovqToXmm,
     MovqFromXmm,
     Movddup,
+    Paddq,
+    Psubq,
+    Pcmpeqd,
+    Punpckldq,
+    Unpcklpd,
+    Unpckhpd,
+    Psllq,
+    Psrlq,
+    Pextrq,
+    Pblendw,
 };
 
 enum class CondCode : uint8_t {

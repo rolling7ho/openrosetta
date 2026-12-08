@@ -50,11 +50,15 @@ public:
     void movz(bool is64, A64Reg rd, uint16_t imm16, uint8_t lsl16 = 0);
     void movk(bool is64, A64Reg rd, uint16_t imm16, uint8_t lsl16 = 0);
     void mov_imm64(A64Reg rd, uint64_t val);
+    void mov_imm64_fixed4(A64Reg rd, uint64_t val);
     void mov_reg(bool is64, A64Reg rd, A64Reg rm);
 
     void add_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12, bool allow_sp = false);
     void sub_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12, bool allow_sp = false);
+    void adds_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12);
+    void subs_imm(bool is64, A64Reg rd, A64Reg rn, uint16_t imm12);
     void add_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags = false);
+    void add_reg_lsl(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, uint8_t shift);
     void sub_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags = false);
     void adc_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags = false);
     void sbc_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags = false);
@@ -62,6 +66,7 @@ public:
     void cmp_imm(bool is64, A64Reg rn, uint16_t imm12);
 
     void and_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm, bool set_flags = false);
+    void and_imm_lowbits(bool is64, A64Reg rd, A64Reg rn, uint8_t low_bits);
     void orr_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm);
     void eor_reg(bool is64, A64Reg rd, A64Reg rn, A64Reg rm);
     void mvn_reg(bool is64, A64Reg rd, A64Reg rm);
@@ -98,10 +103,16 @@ public:
     // Memory loads & stores (unsigned scaled offset, plus FEAT_LRCPC2 unscaled signed imm9)
     void ldr_uoff(uint8_t size_bytes, A64Reg rt, A64Reg rn, uint32_t byte_offset);
     void str_uoff(uint8_t size_bytes, A64Reg rt, A64Reg rn, uint32_t byte_offset);
+    void ldur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9);
+    void stur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9);
+    void ldp_x(A64Reg rt1, A64Reg rt2, A64Reg rn, int32_t byte_offset);
+    void stp_x(A64Reg rt1, A64Reg rt2, A64Reg rn, int32_t byte_offset);
     void ldr_uxtw(uint8_t size_bytes, A64Reg rt, A64Reg r_base, A64Reg w_ea);
     void str_uxtw(uint8_t size_bytes, A64Reg rt, A64Reg r_base, A64Reg w_ea);
     void ldr_reg_x(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm);
     void str_reg_x(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm);
+    void ldr_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm, bool scale);
+    void str_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm, bool scale);
 
     // FEAT_LRCPC / FEAT_LRCPC2 software x86-TSO ordering (ADR-003 Rule 3)
     void ldapur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9);
@@ -115,13 +126,46 @@ public:
     void swpal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
     void casal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
 
-    // NEON 128-bit load/store & popcount helper (CNT V0.8B)
+    // NEON 128-bit load/store & FP/SIMD operations (ARM DDI 0487 C7.2)
     void fmov_d_to_x(A64Reg rd, uint8_t vn);
     void fmov_x_to_d(uint8_t vd, A64Reg rn);
     void cnt_v_8b(uint8_t vd, uint8_t vn);
     void addv_b_8b(uint8_t vd, uint8_t vn);
     void ldr_q_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
     void str_q_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
+    void ldur_q(uint8_t vt, A64Reg rn, int16_t simm9);
+    void stur_q(uint8_t vt, A64Reg rn, int16_t simm9);
+    void ldr_q_reg(uint8_t vt, A64Reg rn, A64Reg rm, bool scale = false);
+    void str_q_reg(uint8_t vt, A64Reg rn, A64Reg rm, bool scale = false);
+    void ldr_s_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
+    void str_s_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
+    void ldr_d_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
+    void str_d_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
+    void fadd_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fsub_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmul_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fdiv_4s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fadd_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fsub_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmul_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fdiv_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fadd_s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fsub_s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmul_s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fdiv_s(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fadd_d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fsub_d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fmul_d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void fdiv_d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void orr_16b(uint8_t vd, uint8_t vn, uint8_t vm);
+    void eor_16b(uint8_t vd, uint8_t vn, uint8_t vm);
+    void and_16b(uint8_t vd, uint8_t vn, uint8_t vm);
+    void dup_4s_elem(uint8_t vd, uint8_t vn, uint8_t elem_idx);
+    void dup_2d_0(uint8_t vd, uint8_t vn);
+    void fmov_s_to_w(A64Reg rd, uint8_t vn);
+    void fmov_w_to_s(uint8_t vd, A64Reg rn);
+    void ins_s0(uint8_t vd, uint8_t vn);
+    void ins_d0(uint8_t vd, uint8_t vn);
 
     // Control flow
     void b(Label& lbl);

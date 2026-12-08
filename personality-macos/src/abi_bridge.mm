@@ -129,6 +129,12 @@ bool is_known_data_symbol(std::string_view name) {
         "_CGRectNull",
         "_CGPointZero",
         "_CGSizeZero",
+        "_NSApp",
+        "_NSZeroRect",
+        "_NSZeroPoint",
+        "_NSZeroSize",
+        "_NSDefaultRunLoopMode",
+        "_NSRunLoopCommonModes",
         "_dispatch_main_q",
         "_environ",
     };
@@ -172,10 +178,11 @@ bool parse_objc_type_encoding(const char* enc, ObjCParsedSig& out) {
     // Skip qualifiers
     while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V') ++p;
 
-    if (std::strncmp(p, "{CGRect=", 8) == 0) {
+    if (std::strncmp(p, "{CGRect=", 8) == 0 || std::strncmp(p, "{_NSRect=", 9) == 0) {
         out.ret_class = SdkArgClass::Hfa4Double;
         skip_balanced('{', '}');
-    } else if (std::strncmp(p, "{CGPoint=", 9) == 0 || std::strncmp(p, "{CGSize=", 8) == 0) {
+    } else if (std::strncmp(p, "{CGPoint=", 9) == 0 || std::strncmp(p, "{CGSize=", 8) == 0 ||
+               std::strncmp(p, "{_NSPoint=", 10) == 0 || std::strncmp(p, "{_NSSize=", 9) == 0) {
         out.ret_class = SdkArgClass::Hfa2Double;
         skip_balanced('{', '}');
     } else if (*p == 'd') {
@@ -203,8 +210,10 @@ bool parse_objc_type_encoding(const char* enc, ObjCParsedSig& out) {
         if (!*p) break;
         SdkArgClass cls = SdkArgClass::Int64;
         if (*p == '{') {
-            if (std::strncmp(p, "{CGRect=", 8) == 0) cls = SdkArgClass::Hfa4Double;
-            else if (std::strncmp(p, "{CGPoint=", 9) == 0 || std::strncmp(p, "{CGSize=", 8) == 0) {
+            if (std::strncmp(p, "{CGRect=", 8) == 0 || std::strncmp(p, "{_NSRect=", 9) == 0) {
+                cls = SdkArgClass::Hfa4Double;
+            } else if (std::strncmp(p, "{CGPoint=", 9) == 0 || std::strncmp(p, "{CGSize=", 8) == 0 ||
+                       std::strncmp(p, "{_NSPoint=", 10) == 0 || std::strncmp(p, "{_NSSize=", 9) == 0) {
                 cls = SdkArgClass::Hfa2Double;
             }
             skip_balanced('{', '}');
@@ -902,6 +911,18 @@ void AbiBridge::Impl::dispatch_objc(core::CPUState& st, bool is_stret, void* sen
                 std::memcpy(&bits, &dv, 8);
                 stack_words.push_back(bits);
             }
+        } else if (cls_arg == SdkArgClass::Hfa2Double) {
+            for (int k = 0; k < 2; ++k) {
+                double dv = 0.0;
+                if (xmm_in < 8) std::memcpy(&dv, st.ymm[xmm_in++], 8);
+                else std::memcpy(&dv, &guest_stack[gst_stk++], 8);
+                if (ad < 8) dregs[ad++] = dv;
+                else {
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &dv, 8);
+                    stack_words.push_back(bits);
+                }
+            }
         } else if (cls_arg == SdkArgClass::Hfa4Double) {
             for (int k = 0; k < 4; ++k) {
                 double dv = 0.0;
@@ -923,6 +944,9 @@ void AbiBridge::Impl::dispatch_objc(core::CPUState& st, bool is_stret, void* sen
     if (sig.ret_class == SdkArgClass::Hfa4Double && sret_ptr != 0) {
         std::memcpy(reinterpret_cast<void*>(sret_ptr), &extra[1], 32);
         st.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = sret_ptr;
+    } else if (sig.ret_class == SdkArgClass::Hfa2Double) {
+        std::memcpy(st.ymm[0], &extra[1], 8);
+        std::memcpy(st.ymm[1], &extra[2], 8);
     } else if (sig.ret_class == SdkArgClass::Float64 || sig.ret_class == SdkArgClass::Float32) {
         std::memcpy(st.ymm[0], &extra[1], 8);
     } else {

@@ -1,4 +1,5 @@
 // Spec: ADR-006 (EXP-014 Native Single-Hop CLI Host for Personality A Mach-O Execution)
+// Spec: ADR-003 (Dual-Tier Execution + Relocatable .oroa AOT Cache Flags)
 
 #include "openrosetta/macos/runtime.hpp"
 
@@ -16,6 +17,13 @@ int main(int argc, char** argv, char** envp) {
         if (target_idx < 0) {
             if (arg == "--tier0") {
                 cfg.tier0_only = true;
+            } else if (arg == "--tier1-only") {
+                cfg.enable_tier2 = false;
+            } else if (arg == "--tier2") {
+                cfg.enable_tier2 = true;
+                cfg.tier2_promote_threshold = 1u;
+            } else if (arg == "--aot-cache" && i + 1 < argc) {
+                cfg.aot_cache_path = argv[++i];
             } else if (arg == "--no-tso") {
                 cfg.enable_tso = false;
             } else if (arg == "--stats") {
@@ -28,7 +36,10 @@ int main(int argc, char** argv, char** envp) {
     }
 
     if (target_idx < 0) {
-        std::fprintf(stderr, "Usage: %s [--tier0] [--no-tso] [--stats] <x86_64_macho> [args...]\n", argv[0]);
+        std::fprintf(
+            stderr,
+            "Usage: %s [--tier0] [--tier1-only] [--tier2] [--aot-cache <path.oroa>] [--no-tso] [--stats] <x86_64_macho> [args...]\n",
+            argv[0]);
         return 64;
     }
 
@@ -49,9 +60,16 @@ int main(int argc, char** argv, char** envp) {
         const auto& st = rt.stats();
         std::fprintf(
             stderr,
-            "openrosetta stats: blocks=%llu tier1_entries=%llu tier0_steps=%llu syscalls=%llu thunks=%llu elided_stack=%llu elided_const=%llu dead_flags=%llu\n",
+            "openrosetta stats: t1_blocks=%llu t2_blocks=%llu aot_loaded=%llu aot_build_us=%llu aot_load_us=%llu "
+            "t1_entries=%llu t2_entries=%llu tier0_steps=%llu syscalls=%llu thunks=%llu elided_stack=%llu "
+            "elided_const=%llu dead_flags=%llu\n",
             (unsigned long long)st.blocks_compiled,
+            (unsigned long long)st.tier2_blocks_compiled,
+            (unsigned long long)st.aot_units_loaded,
+            (unsigned long long)st.aot_build_us,
+            (unsigned long long)st.aot_load_us,
             (unsigned long long)st.tier1_entries,
+            (unsigned long long)st.tier2_entries,
             (unsigned long long)st.tier0_steps,
             (unsigned long long)st.syscalls,
             (unsigned long long)st.thunks,
