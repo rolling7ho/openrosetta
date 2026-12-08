@@ -1039,7 +1039,8 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
     }
 
     case InstOp::Andps:
-    case InstOp::Andpd: {
+    case InstOp::Andpd:
+    case InstOp::Pand: {
         uint8_t a[16]{}, b[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
@@ -1049,8 +1050,19 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
         return ExitReason::None;
     }
 
+    case InstOp::Pandn: {
+        uint8_t a[16]{}, b[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < 16; ++i) a[i] = static_cast<uint8_t>((~a[i]) & b[i]);
+        if (!write_xmm(st, mem, inst, inst.ops[0], a, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
     case InstOp::Orps:
-    case InstOp::Orpd: {
+    case InstOp::Orpd:
+    case InstOp::Por: {
         uint8_t a[16]{}, b[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
@@ -1180,15 +1192,80 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
         return ExitReason::None;
     }
 
+    case InstOp::Paddb:
+    case InstOp::Pmaxub:
+    case InstOp::Pcmpeqb: {
+        uint8_t a[16]{}, b[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        for (int i = 0; i < 16; ++i) {
+            if (inst.op == InstOp::Paddb) a[i] = static_cast<uint8_t>(a[i] + b[i]);
+            else if (inst.op == InstOp::Pmaxub) a[i] = (a[i] > b[i]) ? a[i] : b[i];
+            else a[i] = (a[i] == b[i]) ? 0xFFu : 0x00u;
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], a, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Punpcklbw:
+    case InstOp::Punpcklwd:
     case InstOp::Punpckldq: {
         uint8_t a[16]{}, b[16]{}, r[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
-        std::memcpy(r + 0, a + 0, 4);
-        std::memcpy(r + 4, b + 0, 4);
-        std::memcpy(r + 8, a + 4, 4);
-        std::memcpy(r + 12, b + 4, 4);
+        const size_t elem = (inst.op == InstOp::Punpcklbw) ? 1u :
+                            (inst.op == InstOp::Punpcklwd) ? 2u : 4u;
+        const size_t count = 8u / elem;
+        for (size_t i = 0; i < count; ++i) {
+            std::memcpy(r + (i * 2u) * elem, a + i * elem, elem);
+            std::memcpy(r + (i * 2u + 1u) * elem, b + i * elem, elem);
+        }
         if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Pshuflw: {
+        uint8_t src[16]{}, dst[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        const uint8_t imm = static_cast<uint8_t>(inst.ops[2].imm);
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t lane = (imm >> (i * 2)) & 3u;
+            std::memcpy(dst + i * 2, src + lane * 2, 2);
+        }
+        std::memcpy(dst + 8, src + 8, 8);
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Shufps: {
+        uint8_t a[16]{}, b[16]{}, dst[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        const uint8_t imm = static_cast<uint8_t>(inst.ops[2].imm);
+        std::memcpy(dst + 0, a + ((imm >> 0) & 3u) * 4u, 4);
+        std::memcpy(dst + 4, a + ((imm >> 2) & 3u) * 4u, 4);
+        std::memcpy(dst + 8, b + ((imm >> 4) & 3u) * 4u, 4);
+        std::memcpy(dst + 12, b + ((imm >> 6) & 3u) * 4u, 4);
+        if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Movmskps: {
+        uint8_t src[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
+        uint32_t mask = 0;
+        for (int i = 0; i < 4; ++i) {
+            uint32_t v = 0;
+            std::memcpy(&v, src + i * 4, 4);
+            if ((v >> 31) != 0u) mask |= (1u << i);
+        }
+        if (!write_operand(st, mem, inst, inst.ops[0], static_cast<uint64_t>(mask))) {
+            return ExitReason::MemoryFault;
+        }
         st.rip = next_rip;
         return ExitReason::None;
     }

@@ -349,6 +349,7 @@ if(NOT OPENROSETTA_ASAN)
         set(XTAJIT_DLL "${CMAKE_CURRENT_BINARY_DIR}/xtajit.dll")
         set(GUEST_WIN64_OPS_DLL "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_ops.dll")
         set(GUEST_WIN64_CONSOLE_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_console.exe")
+        set(GUEST_WIN64_D3D11_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d11.exe")
 
         add_custom_command(
             OUTPUT ${XTAJIT64_DLL}
@@ -397,8 +398,20 @@ if(NOT OPENROSETTA_ASAN)
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_console.c
             COMMENT "Building x86_64 PE guest_win64_console.exe"
         )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_D3D11_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11.c
+                    -ld3d11 -ldxgi -lkernel32
+                    -o ${GUEST_WIN64_D3D11_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11.c
+            COMMENT "Building x86_64 PE guest_win64_d3d11.exe"
+        )
         add_custom_target(phase1c_wine_pe_artifacts ALL DEPENDS
-            ${XTAJIT64_DLL} ${XTAJIT_DLL} ${GUEST_WIN64_OPS_DLL} ${GUEST_WIN64_CONSOLE_EXE}
+            ${XTAJIT64_DLL} ${XTAJIT_DLL} ${GUEST_WIN64_OPS_DLL}
+            ${GUEST_WIN64_CONSOLE_EXE} ${GUEST_WIN64_D3D11_EXE}
         )
 
         add_executable(test_personality_wine_bridge tests/test_personality_wine_bridge.cpp)

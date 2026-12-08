@@ -143,6 +143,17 @@ enum class InstOp : uint16_t {
     Pblendw,
     Paddd,
     Pshufd,
+    Pand,
+    Pandn,
+    Por,
+    Paddb,
+    Pmaxub,
+    Pcmpeqb,
+    Punpcklbw,
+    Punpcklwd,
+    Pshuflw,
+    Shufps,
+    Movmskps,
 };
 
 enum class CondCode : uint8_t {

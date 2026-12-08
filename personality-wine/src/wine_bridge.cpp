@@ -7,6 +7,7 @@
 #include "openrosetta/core/tier0_interpreter.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -418,6 +419,13 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
             if (er == core::ExitReason::None || er == core::ExitReason::Returned) {
                 return 1;
             }
+            if (exit_bounce != nullptr) {
+                const auto* b = reinterpret_cast<const uint8_t*>(state.rip);
+                std::fprintf(stderr,
+                    "openrosetta_wine: exit_reason=%d rip=0x%llx bytes=%02x %02x %02x %02x %02x %02x\n",
+                    static_cast<int>(er), static_cast<unsigned long long>(state.rip),
+                    b[0], b[1], b[2], b[3], b[4], b[5]);
+            }
             return -1;
         }
         if (state.exit_reason == core::ExitReason::None ||
@@ -622,6 +630,17 @@ bool WineRuntime::call_x64(CHPE_V2_CPU_AREA_INFO* area, uint64_t target_rip,
 }
 
 static bool finish_bounce_session(WineBounceSession* sess, OpenRosettaWineExitArgs* args, bool ok) {
+    if (!ok) {
+        const auto* b = (sess->state.rip >= 0x10000ULL)
+                            ? reinterpret_cast<const uint8_t*>(sess->state.rip)
+                            : nullptr;
+        std::fprintf(stderr,
+            "openrosetta_wine: aborted exit_reason=%d rip=0x%llx bytes=%02x %02x %02x %02x %02x %02x\n",
+            static_cast<int>(sess->state.exit_reason),
+            static_cast<unsigned long long>(sess->state.rip),
+            b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0,
+            b ? b[3] : 0, b ? b[4] : 0, b ? b[5] : 0);
+    }
     if (args->area != nullptr) {
         if (args->area->ContextAmd64 != nullptr) {
             cpu_state_to_arm64ec_context(sess->state, *args->area->ContextAmd64);
