@@ -159,6 +159,11 @@ enum class InstOp : uint16_t {
     Packuswb,
     Punpckhbw,
     Pshufhw,
+    Punpcklqdq,
+    Packssdw,
+    Pmovmskb,
+    Cpuid,
+    Rdtsc,
 };
 
 enum class CondCode : uint8_t {

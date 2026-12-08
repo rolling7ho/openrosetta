@@ -581,6 +581,14 @@ void Arm64Emitter::cbnz(bool is64, A64Reg rt, Label& lbl) {
     }
 }
 
+void Arm64Emitter::tbnz_rel(A64Reg rt, uint8_t bit, int32_t imm14_words) {
+    check_no_x18(rt);
+    const uint32_t b5 = (static_cast<uint32_t>(bit) >> 5) & 1u;
+    const uint32_t b40 = static_cast<uint32_t>(bit) & 31u;
+    const uint32_t imm14 = static_cast<uint32_t>(imm14_words) & 0x3FFFu;
+    emit((b5 << 31) | 0x37000000u | (b40 << 19) | (imm14 << 5) | rnum(rt));
+}
+
 void Arm64Emitter::blr(A64Reg rn) {
     emit(0xD63F0000u | (rnum(rn) << 5));
 }

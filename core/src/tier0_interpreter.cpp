@@ -343,6 +343,39 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
     case InstOp::Ud2:
         return ExitReason::Ud2;
 
+    case InstOp::Cpuid: {
+        const uint32_t leaf = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RAX)]);
+        uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (leaf == 0u) {
+            eax = 1u;
+            ebx = 0x756E6547u;  // "Genu"
+            edx = 0x49656E69u;  // "ineI"
+            ecx = 0x6C65746Eu;  // "ntel"
+        } else if (leaf == 1u) {
+            eax = 0x000206A7u;  // Sandy Bridge family/model/stepping
+            ebx = 0x00010800u;  // CLFLUSH size 64B, 1 logical processor
+            ecx = 0x00080201u;  // SSE3 | SSSE3 | SSE4.1 (no OSXSAVE/AVX)
+            edx = 0x078BFBFFu;  // FPU | TSC | CMOV | CX8 | SSE | SSE2 | MMX | FXSR
+        }
+        st.gpr[static_cast<uint8_t>(X86Reg::RAX)] = eax;
+        st.gpr[static_cast<uint8_t>(X86Reg::RBX)] = ebx;
+        st.gpr[static_cast<uint8_t>(X86Reg::RCX)] = ecx;
+        st.gpr[static_cast<uint8_t>(X86Reg::RDX)] = edx;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
+    case InstOp::Rdtsc: {
+        uint64_t ticks = 0;
+#if defined(__aarch64__)
+        __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(ticks));
+#endif
+        st.gpr[static_cast<uint8_t>(X86Reg::RAX)] = ticks & 0xFFFFFFFFu;
+        st.gpr[static_cast<uint8_t>(X86Reg::RDX)] = (ticks >> 32) & 0xFFFFFFFFu;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
     case InstOp::Mov: {
         uint64_t val = 0;
         if (inst.ops[1].kind == OperandKind::Imm) {
@@ -1239,17 +1272,31 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
         return ExitReason::None;
     }
 
-    case InstOp::Packuswb: {
+    case InstOp::Packuswb:
+    case InstOp::Packssdw: {
         uint8_t a[16]{}, b[16]{}, dst[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
-        for (size_t i = 0; i < 8u; ++i) {
-            int16_t va = 0;
-            int16_t vb = 0;
-            std::memcpy(&va, a + i * 2u, 2);
-            std::memcpy(&vb, b + i * 2u, 2);
-            dst[i] = static_cast<uint8_t>(va < 0 ? 0 : (va > 255 ? 255 : va));
-            dst[8u + i] = static_cast<uint8_t>(vb < 0 ? 0 : (vb > 255 ? 255 : vb));
+        if (inst.op == InstOp::Packuswb) {
+            for (size_t i = 0; i < 8u; ++i) {
+                int16_t va = 0;
+                int16_t vb = 0;
+                std::memcpy(&va, a + i * 2u, 2);
+                std::memcpy(&vb, b + i * 2u, 2);
+                dst[i] = static_cast<uint8_t>(va < 0 ? 0 : (va > 255 ? 255 : va));
+                dst[8u + i] = static_cast<uint8_t>(vb < 0 ? 0 : (vb > 255 ? 255 : vb));
+            }
+        } else {
+            for (size_t i = 0; i < 4u; ++i) {
+                int32_t va = 0;
+                int32_t vb = 0;
+                std::memcpy(&va, a + i * 4u, 4);
+                std::memcpy(&vb, b + i * 4u, 4);
+                const int16_t sa = static_cast<int16_t>(va < -32768 ? -32768 : (va > 32767 ? 32767 : va));
+                const int16_t sb = static_cast<int16_t>(vb < -32768 ? -32768 : (vb > 32767 ? 32767 : vb));
+                std::memcpy(dst + i * 2u, &sa, 2);
+                std::memcpy(dst + 8u + i * 2u, &sb, 2);
+            }
         }
         if (!write_xmm(st, mem, inst, inst.ops[0], dst, 16)) return ExitReason::MemoryFault;
         st.rip = next_rip;
@@ -1288,14 +1335,21 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
         return ExitReason::None;
     }
 
-    case InstOp::Movmskps: {
+    case InstOp::Movmskps:
+    case InstOp::Pmovmskb: {
         uint8_t src[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[1], src)) return ExitReason::MemoryFault;
         uint32_t mask = 0;
-        for (int i = 0; i < 4; ++i) {
-            uint32_t v = 0;
-            std::memcpy(&v, src + i * 4, 4);
-            if ((v >> 31) != 0u) mask |= (1u << i);
+        if (inst.op == InstOp::Movmskps) {
+            for (int i = 0; i < 4; ++i) {
+                uint32_t v = 0;
+                std::memcpy(&v, src + i * 4, 4);
+                if ((v >> 31) != 0u) mask |= (1u << i);
+            }
+        } else {
+            for (int i = 0; i < 16; ++i) {
+                if ((src[i] & 0x80u) != 0u) mask |= (1u << i);
+            }
         }
         if (!write_operand(st, mem, inst, inst.ops[0], static_cast<uint64_t>(mask))) {
             return ExitReason::MemoryFault;
@@ -1305,11 +1359,12 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
     }
 
     case InstOp::Unpcklpd:
+    case InstOp::Punpcklqdq:
     case InstOp::Unpckhpd: {
         uint8_t a[16]{}, b[16]{}, r[16]{};
         if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
         if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
-        const size_t off = (inst.op == InstOp::Unpcklpd) ? 0u : 8u;
+        const size_t off = (inst.op == InstOp::Unpckhpd) ? 8u : 0u;
         std::memcpy(r + 0, a + off, 8);
         std::memcpy(r + 8, b + off, 8);
         if (!write_xmm(st, mem, inst, inst.ops[0], r, 16)) return ExitReason::MemoryFault;

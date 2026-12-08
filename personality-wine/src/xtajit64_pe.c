@@ -81,9 +81,10 @@ struct OpenRosettaWineExitArgs {
     uint64_t ec_ret_rax;
     void* session;
     uint8_t ec_ret_xmm0[16];
+    uint64_t teb;
 };
 
-_Static_assert(sizeof(struct OpenRosettaWineExitArgs) == 0x110,
+_Static_assert(sizeof(struct OpenRosettaWineExitArgs) == 0x118,
                "OpenRosettaWineExitArgs ABI size mismatch");
 
 enum {
@@ -175,7 +176,8 @@ static uint64_t __attribute__((naked)) xtajit_invoke_ec_on_pe_stack(
     const uint64_t* gp6,
     const uint8_t* xmm4,
     const uint64_t* stack_args,
-    uint8_t* out_xmm0) {
+    uint8_t* out_xmm0,
+    uint64_t guest_rsp) {
     __asm__(
         ".seh_proc \"#xtajit_invoke_ec_on_pe_stack\"\n\t"
         "stp x29, x30, [sp, #-96]!\n\t"
@@ -194,6 +196,17 @@ static uint64_t __attribute__((naked)) xtajit_invoke_ec_on_pe_stack(
         "mov x20, x1\n\t"
         "mov x21, x2\n\t"
         "mov x22, x3\n\t"
+        "cbz x5, 0f\n\t"
+        "mov x9, sp\n\t"
+        "cmp x5, x9\n\t"
+        "b.hs 0f\n\t"
+        "sub x10, x9, x5\n\t"
+        "mov x11, #0x400000\n\t"
+        "cmp x10, x11\n\t"
+        "b.hi 0f\n\t"
+        "and x11, x5, #-16\n\t"
+        "mov sp, x11\n\t"
+        "0:\n\t"
         "sub sp, sp, #32\n\t"
         "ldp x9, x10, [x22, #32]\n\t"
         "stp x9, x10, [sp, #0]\n\t"
@@ -206,7 +219,7 @@ static uint64_t __attribute__((naked)) xtajit_invoke_ec_on_pe_stack(
         "ldp x0, x1, [x20, #0]\n\t"
         "ldp x2, x3, [x20, #16]\n\t"
         "blr x19\n\t"
-        "add sp, sp, #32\n\t"
+        "mov sp, x29\n\t"
         "ldr x4, [x29, #64]\n\t"
         "cbz x4, 1f\n\t"
         "str q0, [x4]\n\t"
@@ -388,7 +401,8 @@ static NTSTATUS run_bounce_loop(unsigned int initial_op, struct OpenRosettaWineE
             args->ec_gp6,
             args->ec_xmm4,
             args->ec_stack_args,
-            args->ec_ret_xmm0);
+            args->ec_ret_xmm0,
+            args->ec_guest_rsp);
         args->ec_bitmap = current_ec_bitmap();
         st = call_unix_dispatcher(g_unixlib_handle, OP_RESUME_X64, args);
     }
@@ -397,24 +411,29 @@ static NTSTATUS run_bounce_loop(unsigned int initial_op, struct OpenRosettaWineE
 
 __declspec(dllexport) uint64_t openrosetta_xtajit64_exit_to_x64_c(
     uint64_t target_rip, uint64_t* regs) {
-    _Alignas(16) uint8_t guest_stack[8192];
+    struct OpenRosettaWineExitArgs args;
+    __builtin_memset(&args, 0, sizeof(args));
     uint64_t local_regs[8];
     __builtin_memcpy(local_regs, regs, sizeof(local_regs));
     const uint8_t* caller_sp = (const uint8_t*)(uintptr_t)local_regs[6];
-    __builtin_memset(guest_stack + sizeof(guest_stack) - 0x80, 0, 0x20);
-    if (caller_sp) {
-        __builtin_memcpy(guest_stack + sizeof(guest_stack) - 0x60, caller_sp + 0x20, 64);
-    } else {
-        __builtin_memset(guest_stack + sizeof(guest_stack) - 0x60, 0, 64);
+    const uint64_t host_sp = (uint64_t)(uintptr_t)&args;
+    const uint64_t safe_rsp = ((host_sp - 0x8000ULL) & ~15ULL) - 0x80ULL;
+    for (uint64_t p = (host_sp & ~0x3fffULL); p >= ((safe_rsp - 0x4000ULL) & ~0x3fffULL); p -= 0x4000ULL) {
+        (void)*(volatile uint8_t*)(uintptr_t)p;
     }
-    local_regs[6] = (uint64_t)(uintptr_t)(guest_stack + sizeof(guest_stack) - 0x80);
+    __builtin_memset((void*)(uintptr_t)safe_rsp, 0, 0x20);
+    if (caller_sp) {
+        __builtin_memcpy((void*)(uintptr_t)(safe_rsp + 0x20ULL), caller_sp + 0x20, 64);
+    } else {
+        __builtin_memset((void*)(uintptr_t)(safe_rsp + 0x20ULL), 0, 64);
+    }
+    local_regs[6] = safe_rsp;
 
-    struct OpenRosettaWineExitArgs args;
-    __builtin_memset(&args, 0, sizeof(args));
     args.area = current_cpu_area();
     args.target_rip = target_rip;
     args.int_regs = local_regs;
     args.ec_bitmap = current_ec_bitmap();
+    args.teb = g_get_teb ? (uint64_t)(uintptr_t)call_get_teb() : 0ULL;
     run_bounce_loop(OP_EXIT_TO_X64, &args);
     return args.out_rax;
 }
@@ -453,6 +472,22 @@ __declspec(dllexport) void WINAPI BeginSimulation(void) {
     __builtin_memset(&args, 0, sizeof(args));
     args.area = current_cpu_area();
     args.ec_bitmap = current_ec_bitmap();
+    args.teb = g_get_teb ? (uint64_t)(uintptr_t)call_get_teb() : 0ULL;
+    if (args.area) {
+        uint8_t* ctx = *(uint8_t**)((uint8_t*)args.area + 0x18);
+        if (ctx) {
+            uint64_t orig_rsp = *(uint64_t*)(ctx + 0x98);
+            uint64_t host_sp = (uint64_t)(uintptr_t)&args;
+            uint64_t safe_rsp = ((host_sp - 0x8000ULL) & ~15ULL) | (orig_rsp & 15ULL);
+            if (orig_rsp != 0 && orig_rsp > safe_rsp && (orig_rsp - safe_rsp) < 0x40000ULL) {
+                for (uint64_t p = (host_sp & ~0x3fffULL); p >= (safe_rsp & ~0x3fffULL); p -= 0x4000ULL) {
+                    (void)*(volatile uint8_t*)(uintptr_t)p;
+                }
+                __builtin_memcpy((void*)(uintptr_t)safe_rsp, (const void*)(uintptr_t)orig_rsp, 0x80);
+                *(uint64_t*)(ctx + 0x98) = safe_rsp;
+            }
+        }
+    }
     run_bounce_loop(OP_BEGIN_SIMULATION, &args);
     NtTerminateProcess(NtCurrentProcess(), 0);
 }

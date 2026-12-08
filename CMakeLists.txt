@@ -352,12 +352,14 @@ if(NOT OPENROSETTA_ASAN)
         set(GUEST_WIN64_D3D11_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d11.exe")
         set(GUEST_WIN64_D3D11_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d11_bench.exe")
         set(GUEST_ARM64_D3D11_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_arm64_d3d11_bench.exe")
+        set(GUEST_WIN64_VULKAN_PROBE_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_vulkan_probe.exe")
 
         add_custom_command(
             OUTPUT ${XTAJIT64_DLL}
             COMMAND ${LLVM_MINGW_ROOT}/bin/arm64ec-w64-mingw32-clang
                     -shared -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
                     -nostdlib -Wl,-e,DllMainCRTStartup
+                    -Wl,-Xlink=-filealign:65536,-Xlink=-align:65536,-Xlink=-driver
                     ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit64_pe.c
                     ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit64.def
                     -lmingwex -lntdll
@@ -371,6 +373,7 @@ if(NOT OPENROSETTA_ASAN)
             COMMAND ${LLVM_MINGW_ROOT}/bin/aarch64-w64-mingw32-clang
                     -shared -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
                     -nostdlib -Wl,-e,DllMainCRTStartup
+                    -Wl,-Xlink=-filealign:65536,-Xlink=-align:65536,-Xlink=-driver
                     ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit_wow64_pe.c
                     ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit.def
                     -lntdll
@@ -434,10 +437,22 @@ if(NOT OPENROSETTA_ASAN)
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d11_bench.c
             COMMENT "Building aarch64 PE guest_arm64_d3d11_bench.exe"
         )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_VULKAN_PROBE_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_vulkan_probe.c
+                    -lkernel32
+                    -o ${GUEST_WIN64_VULKAN_PROBE_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_vulkan_probe.c
+            COMMENT "Building x86_64 PE guest_win64_vulkan_probe.exe"
+        )
         add_custom_target(phase1c_wine_pe_artifacts ALL DEPENDS
             ${XTAJIT64_DLL} ${XTAJIT_DLL} ${GUEST_WIN64_OPS_DLL}
             ${GUEST_WIN64_CONSOLE_EXE} ${GUEST_WIN64_D3D11_EXE}
             ${GUEST_WIN64_D3D11_BENCH_EXE} ${GUEST_ARM64_D3D11_BENCH_EXE}
+            ${GUEST_WIN64_VULKAN_PROBE_EXE}
         )
 
         add_executable(test_personality_wine_bridge tests/test_personality_wine_bridge.cpp)
@@ -472,5 +487,18 @@ if(NOT OPENROSETTA_ASAN)
             COMMAND codesign -f -s - $<TARGET_FILE:test_personality_wine_metal_g32>
         )
         add_test(NAME test_personality_wine_metal_g32 COMMAND test_personality_wine_metal_g32)
+
+        set(OPENROSETTA_WINE_BUILD "${CMAKE_CURRENT_SOURCE_DIR}/../worktrees/winecx-openrosetta-build")
+        set(OPENROSETTA_KOSMICKRISP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../worktrees/kosmickrisp-arm64-install")
+        if(EXISTS "${OPENROSETTA_WINE_BUILD}/loader/wine" AND EXISTS "${OPENROSETTA_KOSMICKRISP_DIR}/libvulkan.1.dylib")
+            add_test(
+                NAME test_personality_wine_vulkan_kosmickrisp
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_personality_wine_vulkan_kosmickrisp.py
+                        --exe ${GUEST_WIN64_VULKAN_PROBE_EXE}
+                        --wine-build ${OPENROSETTA_WINE_BUILD}
+                        --kosmickrisp-dir ${OPENROSETTA_KOSMICKRISP_DIR}
+            )
+        endif()
     endif()
 endif()

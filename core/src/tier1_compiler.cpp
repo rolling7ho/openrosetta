@@ -133,7 +133,21 @@ void emit_compute_ea(Arm64Emitter& e, const DecodedInst& inst, const MemOperand&
 
 void emit_mem_load(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg dst, A64Reg ea) {
     if (order == MemOrder::AcquireRCpc || order == MemOrder::SeqCst) {
+        if (size_bytes <= 1) {
+            e.ldapur(size_bytes, dst, ea, 0);
+            return;
+        }
+        // Guard against FEAT_LRCPC2 LDAPUR SIGBUS on unaligned 16B-crossing loads
+        const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
+        for (uint8_t b = 0; b < align_bits; ++b) {
+            e.tbnz_rel(ea, b, static_cast<int32_t>(align_bits - b) + 2);
+        }
         e.ldapur(size_bytes, dst, ea, 0);
+        Label done;
+        e.b(done);
+        e.ldr_uoff(size_bytes, dst, ea, 0);
+        e.dmb(order == MemOrder::SeqCst ? A64DmbOpt::ISH : A64DmbOpt::ISHLD);
+        e.bind(done);
     } else {
         e.ldr_uoff(size_bytes, dst, ea, 0);
     }
@@ -141,7 +155,23 @@ void emit_mem_load(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg d
 
 void emit_mem_store(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg src, A64Reg ea) {
     if (order == MemOrder::Release || order == MemOrder::SeqCst) {
+        if (size_bytes <= 1) {
+            e.stlur(size_bytes, src, ea, 0);
+            return;
+        }
+        const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
+        for (uint8_t b = 0; b < align_bits; ++b) {
+            e.tbnz_rel(ea, b, static_cast<int32_t>(align_bits - b) + 2);
+        }
         e.stlur(size_bytes, src, ea, 0);
+        Label done;
+        e.b(done);
+        e.dmb(A64DmbOpt::ISH);
+        e.str_uoff(size_bytes, src, ea, 0);
+        if (order == MemOrder::SeqCst) {
+            e.dmb(A64DmbOpt::ISH);
+        }
+        e.bind(done);
     } else {
         e.str_uoff(size_bytes, src, ea, 0);
     }
@@ -1356,12 +1386,12 @@ bool Tier1Compiler::compile_region(
         }
 
         case InstOp::Call: {
-            e.mov_imm64(kScratch1, next_rip);
-            e.ldr_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-            e.sub_imm(true, kScratch2, kScratch2, 8);
-            e.str_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-            emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
             if (inst.ops[0].kind == OperandKind::Imm) {
+                e.mov_imm64(kScratch1, next_rip);
+                e.ldr_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+                e.sub_imm(true, kScratch2, kScratch2, 8);
+                e.str_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+                emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
                 const uint64_t tgt = next_rip + static_cast<uint64_t>(inst.ops[0].imm);
                 auto it = addr_to_idx.find(tgt);
                 if (it != addr_to_idx.end()) {
@@ -1370,8 +1400,14 @@ bool Tier1Compiler::compile_region(
                     emit_exit_with_rip(e, tgt, ExitReason::None, kScratch0);
                 }
             } else {
+                // Evaluate r/m64 target BEFORE decrementing RSP (call *0xc0(%rsp) / call *(%rsp) reads pre-call RSP)
                 bool d = false;
                 load_op(inst.ops[0], kScratch0, kScratch2, d);
+                e.mov_imm64(kScratch1, next_rip);
+                e.ldr_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+                e.sub_imm(true, kScratch2, kScratch2, 8);
+                e.str_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+                emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
                 e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
                 e.movz(false, kScratch2, static_cast<uint16_t>(ExitReason::None));
                 e.str_uoff(4, kScratch2, kCpu, static_cast<uint32_t>(kOffsetExitReason));

@@ -195,6 +195,7 @@ struct OpenRosettaWineExitArgs {
     uint64_t ec_ret_rax;
     void* session;
     uint8_t ec_ret_xmm0[16];
+    uint64_t teb;
 };
 
 int32_t openrosetta_wine_process_init(const OpenRosettaWineInitArgs* args);

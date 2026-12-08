@@ -345,7 +345,7 @@ struct WineBounceSession {
     bool is_begin_sim = false;
 };
 
-static_assert(sizeof(OpenRosettaWineExitArgs) == 0x110,
+static_assert(sizeof(OpenRosettaWineExitArgs) == 0x118,
               "OpenRosettaWineExitArgs ABI size mismatch with xtajit64_pe.c");
 static_assert(offsetof(OpenRosettaWineExitArgs, ec_xmm4) == 0x40,
               "OpenRosettaWineExitArgs ec_xmm4 offset mismatch");
@@ -681,6 +681,7 @@ bool WineRuntime::start_exit_bounce(CHPE_V2_CPU_AREA_INFO* area, bool is_begin_s
         }
         ++stats_.simulations;
         arm64ec_context_to_cpu_state(*area->ContextAmd64, sess->state);
+        sess->state.gs_base = args->teb;
         sess->stop_rip = 0ULL;
         area->InSimulation = 1;
     } else {
@@ -699,6 +700,7 @@ bool WineRuntime::start_exit_bounce(CHPE_V2_CPU_AREA_INFO* area, bool is_begin_s
             local_ctx.Fp = args->int_regs[7];
         }
         arm64ec_context_to_cpu_state(local_ctx, sess->state);
+        sess->state.gs_base = args->teb;
         sess->state.rip = args->target_rip;
         sess->stop_rip = kStopSentinelRip;
         const uint64_t cur_rsp = sess->state.gpr[static_cast<uint8_t>(core::X86Reg::RSP)];

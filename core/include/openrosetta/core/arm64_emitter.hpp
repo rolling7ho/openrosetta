@@ -172,6 +172,7 @@ public:
     void b_cond(A64Cond cond, Label& lbl);
     void cbz(bool is64, A64Reg rt, Label& lbl);
     void cbnz(bool is64, A64Reg rt, Label& lbl);
+    void tbnz_rel(A64Reg rt, uint8_t bit, int32_t imm14_words);
     void blr(A64Reg rn);
     void br(A64Reg rn);
     void ret();

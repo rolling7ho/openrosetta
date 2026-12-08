@@ -239,8 +239,27 @@ void emit_base_disp_load(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64R
         } else {
             e.ldur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
         }
-    } else {
+        return;
+    }
+    if (size_bytes <= 1) {
         e.ldapur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+        return;
+    }
+    const A64DmbOpt dmb_opt = (ord == MemOrder::SeqCst) ? A64DmbOpt::ISH : A64DmbOpt::ISHLD;
+    if (disp % size_bytes == 0) {
+        const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
+        for (uint8_t b = 0; b < align_bits; ++b) {
+            e.tbnz_rel(base_r, b, static_cast<int32_t>(align_bits - b) + 2);
+        }
+        e.ldapur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+        Label done;
+        e.b(done);
+        e.ldur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+        e.dmb(dmb_opt);
+        e.bind(done);
+    } else {
+        e.ldur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+        e.dmb(dmb_opt);
     }
 }
 
@@ -252,25 +271,37 @@ void emit_base_disp_store(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64
         } else {
             e.stur(size_bytes, src, base_r, static_cast<int16_t>(disp));
         }
-    } else {
+        return;
+    }
+    if (size_bytes <= 1) {
         e.stlur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+        return;
+    }
+    if (disp % size_bytes == 0) {
+        const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
+        for (uint8_t b = 0; b < align_bits; ++b) {
+            e.tbnz_rel(base_r, b, static_cast<int32_t>(align_bits - b) + 2);
+        }
+        e.stlur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+        Label done;
+        e.b(done);
+        e.dmb(A64DmbOpt::ISH);
+        e.stur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+        if (ord == MemOrder::SeqCst) e.dmb(A64DmbOpt::ISH);
+        e.bind(done);
+    } else {
+        e.dmb(A64DmbOpt::ISH);
+        e.stur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+        if (ord == MemOrder::SeqCst) e.dmb(A64DmbOpt::ISH);
     }
 }
 
 void emit_mem_load(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg dst, A64Reg ea) {
-    if (order == MemOrder::AcquireRCpc || order == MemOrder::SeqCst) {
-        e.ldapur(size_bytes, dst, ea, 0);
-    } else {
-        e.ldr_uoff(size_bytes, dst, ea, 0);
-    }
+    emit_base_disp_load(e, order, size_bytes, dst, ea, 0);
 }
 
 void emit_mem_store(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg src, A64Reg ea) {
-    if (order == MemOrder::Release || order == MemOrder::SeqCst) {
-        e.stlur(size_bytes, src, ea, 0);
-    } else {
-        e.str_uoff(size_bytes, src, ea, 0);
-    }
+    emit_base_disp_store(e, order, size_bytes, src, ea, 0);
 }
 
 void emit_effective_read_ea(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
@@ -1180,6 +1211,11 @@ bool Tier2Compiler::compile_region_relocatable(
                 src = load_op_to(inst.ops[0], kScratch0, kScratch2, dummy);
             }
             const A64Reg rsp_r = gpr_reg(static_cast<uint8_t>(X86Reg::RSP));
+            if (src == rsp_r) {
+                // Push %rsp pushes the pre-decrement RSP value
+                e.mov_reg(true, kScratch0, rsp_r);
+                src = kScratch0;
+            }
             e.sub_imm(true, rsp_r, rsp_r, w);
             emit_mem_store(e, w, node.store_order, src, rsp_r);
             break;
@@ -2300,11 +2336,11 @@ bool Tier2Compiler::compile_region_relocatable(
         }
 
         case InstOp::Call: {
-            rc.emit_mov_guest_addr(e, kScratch1, next_rip);
             const A64Reg rsp_r = gpr_reg(static_cast<uint8_t>(X86Reg::RSP));
-            e.sub_imm(true, rsp_r, rsp_r, 8);
-            emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r);
             if (inst.ops[0].kind == OperandKind::Imm) {
+                rc.emit_mov_guest_addr(e, kScratch1, next_rip);
+                e.sub_imm(true, rsp_r, rsp_r, 8);
+                emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r);
                 const uint64_t tgt = next_rip + static_cast<uint64_t>(inst.ops[0].imm);
                 auto it = addr_to_idx.find(tgt);
                 if (it != addr_to_idx.end()) {
@@ -2313,9 +2349,13 @@ bool Tier2Compiler::compile_region_relocatable(
                     emit_exit_jump(e, rc, tgt, ExitReason::None, epilogue);
                 }
             } else {
+                // Evaluate r/m64 target BEFORE decrementing RSP
                 bool d = false;
                 A64Reg tgt_r = load_op_to(inst.ops[0], kScratch0, kScratch2, d);
                 if (tgt_r != kScratch0) e.mov_reg(true, kScratch0, tgt_r);
+                rc.emit_mov_guest_addr(e, kScratch1, next_rip);
+                e.sub_imm(true, rsp_r, rsp_r, 8);
+                emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r);
                 e.movz(false, kScratch1, static_cast<uint16_t>(ExitReason::None));
                 e.b(epilogue);
             }
