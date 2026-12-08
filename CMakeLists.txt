@@ -9,6 +9,7 @@ set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(OPENROSETTA_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer for non-JIT checks" OFF)
+set(LLVM_MINGW_ROOT "/Users/ivan/Documents/Projects/gmac-workspace/toolchains/llvm-mingw" CACHE PATH "Path to llvm-mingw installation")
 
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 
@@ -81,6 +82,7 @@ add_test(
     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_cleanroom.py
             ${CMAKE_CURRENT_SOURCE_DIR}/core
             ${CMAKE_CURRENT_SOURCE_DIR}/personality-macos
+            ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine
             ${CMAKE_CURRENT_SOURCE_DIR}/tests
             ${CMAKE_CURRENT_SOURCE_DIR}/tools
             ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks
@@ -325,4 +327,99 @@ if(NOT OPENROSETTA_ASAN)
     add_test(NAME test_personality_macos_spawn
              COMMAND test_personality_macos_spawn $<TARGET_FILE:openrosetta>
                      ${GUEST_SPAWN_PARENT_X86} ${GUEST_SPAWN_CHILD_X86} ${NATIVE_GRANDCHILD_ARM64})
+
+    # 10. Personality B (Windows PE / Wine arm64ec & WoW64 G32_BASE) targets
+    add_library(openrosetta_wine SHARED
+        personality-wine/src/wine_bridge.cpp
+        personality-wine/src/wine_trampoline_arm64.S
+    )
+    target_include_directories(openrosetta_wine PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/include
+    )
+    target_link_libraries(openrosetta_wine PUBLIC openrosetta_core)
+    target_compile_options(openrosetta_wine PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Werror -Wno-unused-parameter>
+    )
+    add_custom_command(TARGET openrosetta_wine POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:openrosetta_wine>
+    )
+
+    if(EXISTS "${LLVM_MINGW_ROOT}/bin/arm64ec-w64-mingw32-clang")
+        set(XTAJIT64_DLL "${CMAKE_CURRENT_BINARY_DIR}/xtajit64.dll")
+        set(XTAJIT_DLL "${CMAKE_CURRENT_BINARY_DIR}/xtajit.dll")
+        set(GUEST_WIN64_OPS_DLL "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_ops.dll")
+        set(GUEST_WIN64_CONSOLE_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_console.exe")
+
+        add_custom_command(
+            OUTPUT ${XTAJIT64_DLL}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/arm64ec-w64-mingw32-clang
+                    -shared -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,DllMainCRTStartup
+                    ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit64_pe.c
+                    ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit64.def
+                    -lmingwex -lntdll
+                    -o ${XTAJIT64_DLL}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit64_pe.c
+                    ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit64.def
+            COMMENT "Building arm64ec xtajit64.dll"
+        )
+        add_custom_command(
+            OUTPUT ${XTAJIT_DLL}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/aarch64-w64-mingw32-clang
+                    -shared -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,DllMainCRTStartup
+                    ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit_wow64_pe.c
+                    ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit.def
+                    -lntdll
+                    -o ${XTAJIT_DLL}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit_wow64_pe.c
+                    ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/src/xtajit.def
+            COMMENT "Building aarch64 xtajit.dll"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_OPS_DLL}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -shared -O2 -Wall -Wextra -Werror
+                    -nostdlib -Wl,-e,DllMainCRTStartup
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_ops.c
+                    -o ${GUEST_WIN64_OPS_DLL}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_ops.c
+            COMMENT "Building x86_64 PE guest_win64_ops.dll"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_CONSOLE_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror
+                    -nostdlib -Wl,-e,win64_entry
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_console.c
+                    -lkernel32
+                    -o ${GUEST_WIN64_CONSOLE_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_console.c
+            COMMENT "Building x86_64 PE guest_win64_console.exe"
+        )
+        add_custom_target(phase1c_wine_pe_artifacts ALL DEPENDS
+            ${XTAJIT64_DLL} ${XTAJIT_DLL} ${GUEST_WIN64_OPS_DLL} ${GUEST_WIN64_CONSOLE_EXE}
+        )
+
+        add_executable(test_personality_wine_bridge tests/test_personality_wine_bridge.cpp)
+        target_link_libraries(test_personality_wine_bridge PRIVATE openrosetta_wine)
+        target_compile_options(test_personality_wine_bridge PRIVATE -Wall -Wextra -Werror)
+        add_dependencies(test_personality_wine_bridge phase1c_wine_pe_artifacts)
+        add_custom_command(TARGET test_personality_wine_bridge POST_BUILD
+            COMMAND codesign -f -s - $<TARGET_FILE:test_personality_wine_bridge>
+        )
+        add_test(
+            NAME test_personality_wine_bridge
+            COMMAND test_personality_wine_bridge
+                    ${GUEST_WIN64_OPS_DLL} ${XTAJIT64_DLL} ${XTAJIT_DLL} "${LLVM_MINGW_ROOT}/bin"
+        )
+
+        add_executable(test_personality_wine_g32_wow64 tests/test_personality_wine_g32_wow64.cpp)
+        target_link_libraries(test_personality_wine_g32_wow64 PRIVATE openrosetta_wine)
+        target_compile_options(test_personality_wine_g32_wow64 PRIVATE -Wall -Wextra -Werror)
+        add_custom_command(TARGET test_personality_wine_g32_wow64 POST_BUILD
+            COMMAND codesign -f -s - $<TARGET_FILE:test_personality_wine_g32_wow64>
+        )
+        add_test(NAME test_personality_wine_g32_wow64 COMMAND test_personality_wine_g32_wow64)
+    endif()
 endif()

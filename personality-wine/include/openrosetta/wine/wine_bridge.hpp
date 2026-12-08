@@ -1,0 +1,209 @@
+#pragma once
+
+// Spec: ADR-001 (G32_BASE, mach_vm_remap zero-copy, KUSER_SHARED_DATA fallback)
+// Spec: ADR-003 & ADR-004 (Wine Personality B Dual-Tier Runtime & xtajit64/xtajit Contract)
+
+#include "openrosetta/core/cpu_state.hpp"
+#include "openrosetta/core/jit_arena.hpp"
+#include "openrosetta/core/smc_guard.hpp"
+#include "openrosetta/core/tier1_compiler.hpp"
+#include "openrosetta/core/tier2_compiler.hpp"
+#include "openrosetta/wine/arm64ec_abi.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace openrosetta::wine {
+
+struct WineConfig {
+    bool tier0_only = false;
+    bool enable_tso = true;
+    bool enable_tier2 = true;
+    bool enable_smc_guard = false;
+    uint32_t tier2_promote_threshold = 4u;
+    size_t jit_arena_bytes = 16u * 1024u * 1024u;
+    bool reserve_g32_window = false;
+};
+
+struct WineStats {
+    uint64_t simulations = 0;
+    uint64_t tier1_entries = 0;
+    uint64_t tier2_entries = 0;
+    uint64_t tier0_steps = 0;
+    uint64_t ec_calls = 0;
+    uint64_t fast_forward_hits = 0;
+    uint64_t syscalls = 0;
+    uint64_t smc_invalidations = 0;
+    uint64_t kuser_sigsegv_fallbacks = 0;
+};
+
+// Return value semantics matching Wine NTSTATUS / POSIX execution
+using SyscallCallback = std::function<bool(core::CPUState& state)>;
+using EcTargetResolver = std::function<void*(uint64_t rip)>;
+
+class WineRuntime {
+public:
+    explicit WineRuntime(WineConfig cfg = {});
+    ~WineRuntime();
+
+    WineRuntime(const WineRuntime&) = delete;
+    WineRuntime& operator=(const WineRuntime&) = delete;
+
+    // Reserving/releasing the 4 GiB + 64 KiB 32-bit WoW64 G32_BASE aperture cleanly (ADR-001)
+    bool reserve_g32_window();
+    void release_g32_window();
+    uint64_t g32_base() const { return g32_base_; }
+
+    // Aliases a host page-aligned buffer into G32_BASE via mach_vm_remap (EXP-005 Path A)
+    uint32_t remap_into_g32(void* host_ptr, size_t size_bytes, uint32_t target_va32 = 0);
+
+    // Widens a 32-bit guest pointer inside G32_BASE into a host virtual address cleanly
+    uint64_t widen_g32_ptr(uint32_t va32) const {
+        return va32 == 0 ? 0ULL : (g32_base_ + static_cast<uint64_t>(va32));
+    }
+    uint32_t narrow_g32_ptr(uint64_t host_ptr) const {
+        if (host_ptr == 0 || g32_base_ == 0 || host_ptr < g32_base_ ||
+            host_ptr >= g32_base_ + kG32WindowBytes) {
+            return 0u;
+        }
+        return static_cast<uint32_t>(host_ptr - g32_base_);
+    }
+
+    void set_ec_bitmap(const uint64_t* ec_bitmap) { ec_bitmap_ = ec_bitmap; }
+    void set_external_kuser_page(uint64_t host_addr);
+    void set_syscall_callback(SyscallCallback cb) { syscall_cb_ = std::move(cb); }
+    void set_ec_target_resolver(EcTargetResolver resolver) { ec_resolver_ = std::move(resolver); }
+
+    bool is_ec_code(uint64_t rip) const;
+
+    // Populates host KUSER_SHARED_DATA fields (and G32 mirror when reserved)
+    void refresh_kuser_shared_data();
+    uint64_t kuser_shared_data_addr() const {
+        return kuser_external_ != 0 ? kuser_external_ : reinterpret_cast<uint64_t>(kuser_page_);
+    }
+
+    // Install / remove unentitled SIGSEGV fallback for hardcoded 0x7ffe0000 accesses
+    bool install_kuser_sigsegv_fallback();
+    void remove_kuser_sigsegv_fallback();
+
+    // Runs translated x86_64 execution starting from state.rip until stop_rip or clean exit
+    bool execute_loop(core::CPUState& state, uint64_t stop_rip, bool is_wow64_32 = false,
+                      void* bounce_args = nullptr);
+
+    // Runs/resumes cooperative PE-bounce x64 execution for live Wine xtajit64.dll
+    bool start_exit_bounce(CHPE_V2_CPU_AREA_INFO* area, bool is_begin_sim,
+                           void* exit_args);
+    bool resume_exit_bounce(void* exit_args);
+
+    // Executes an ARM64EC guest context managed via CHPE_V2_CPU_AREA_INFO
+    bool run_simulation(CHPE_V2_CPU_AREA_INFO* area, uint64_t stop_rip);
+
+    // Invokes a guest x86_64 function using ARM64EC NT context register mapping
+    bool call_x64(CHPE_V2_CPU_AREA_INFO* area, uint64_t target_rip, ARM64EC_NT_CONTEXT* ctx);
+
+    // SMC / executable cache invalidation hooks matching xtajit64 / BTCpu exports
+    void invalidate_range(uint64_t addr, size_t size);
+    void flush_all_caches();
+
+    static bool is_processor_feature_present(uint32_t feature);
+
+    const WineStats& stats() const { return stats_; }
+    const WineConfig& config() const { return cfg_; }
+
+private:
+    struct CachedSmcMeta {
+        size_t guest_bytes = 0;
+        uint64_t epoch = 0;
+        uint64_t code_hash = 0;
+        bool hash_mode = false;
+    };
+
+    core::ElisionConfig make_elision_config(uint64_t rip, bool is_wow64_32) const;
+    void* detect_fast_forward_target(uint64_t rip) const;
+    bool invoke_native_ec(uint64_t target_pc, core::CPUState& state);
+
+    WineConfig cfg_;
+    core::JitArena jit_arena_;
+    core::Tier1Compiler tier1_;
+    core::Tier2Compiler tier2_;
+    KUserSharedDataPage* kuser_page_ = nullptr;
+    uint64_t kuser_external_ = 0;
+    uint64_t g32_base_ = 0;
+    uint32_t g32_next_bump_ = 0x10000000u;
+    const uint64_t* ec_bitmap_ = nullptr;
+    SyscallCallback syscall_cb_;
+    EcTargetResolver ec_resolver_;
+    WineStats stats_{};
+
+    std::unordered_map<uint64_t, core::CompiledUnit> jit_cache_;
+    std::unordered_map<uint64_t, core::CompiledUnit> tier2_cache_;
+    std::unordered_map<uint64_t, CachedSmcMeta> smc_meta_;
+    std::unordered_map<uint64_t, uint32_t> tier1_hits_;
+    std::unordered_set<uint64_t> tier0_fallback_rips_;
+};
+
+}  // namespace openrosetta::wine
+
+// C ABI bridge and Wine unixlib dispatch exports for xtajit64.dll / xtajit.dll
+extern "C" {
+
+// Unix call opcodes between xtajit64.dll (PE) and libopenrosetta_wine.so (native arm64)
+enum OpenRosettaWineUnixOp {
+    OPENROSETTA_WINE_UNIX_INIT = 0,
+    OPENROSETTA_WINE_UNIX_THREAD_INIT = 1,
+    OPENROSETTA_WINE_UNIX_BEGIN_SIMULATION = 2,
+    OPENROSETTA_WINE_UNIX_EXIT_TO_X64 = 3,
+    OPENROSETTA_WINE_UNIX_NOTIFY_DIRTY = 4,
+    OPENROSETTA_WINE_UNIX_FLUSH_ALL = 5,
+    OPENROSETTA_WINE_UNIX_FEATURE_PRESENT = 6,
+    OPENROSETTA_WINE_UNIX_RESUME_X64 = 7,
+};
+
+enum OpenRosettaWineExitStatus {
+    OPENROSETTA_WINE_EXIT_DONE = 0,
+    OPENROSETTA_WINE_EXIT_CALL_EC = 1,
+    OPENROSETTA_WINE_EXIT_ERROR = 2,
+};
+
+struct OpenRosettaWineInitArgs {
+    uint64_t* ec_bitmap;
+    void* syscall_bridge;
+    uint64_t kuser_host_addr;
+};
+
+struct OpenRosettaWineDirtyArgs {
+    uint64_t addr;
+    uint64_t size;
+};
+
+struct OpenRosettaWineExitArgs {
+    openrosetta::wine::CHPE_V2_CPU_AREA_INFO* area;
+    uint64_t target_rip;
+    uint64_t* int_regs;    // [x0, x1, x2, x3, x4(r10), x5(r11), sp, fp, ...]
+    uint64_t out_rax;
+    uint64_t* ec_bitmap;
+    uint32_t status;       // OpenRosettaWineExitStatus
+    uint32_t reserved;
+    uint64_t ec_target_pc;
+    uint64_t ec_guest_rsp;
+    uint8_t ec_xmm4[64];
+    uint64_t ec_gp6[6];
+    uint64_t ec_stack_args[8];
+    uint64_t ec_ret_rax;
+    void* session;
+    uint8_t ec_ret_xmm0[16];
+};
+
+int32_t openrosetta_wine_process_init(const OpenRosettaWineInitArgs* args);
+int32_t openrosetta_wine_thread_init(void);
+int32_t openrosetta_wine_begin_simulation(openrosetta::wine::CHPE_V2_CPU_AREA_INFO* area,
+                                          uint64_t stop_rip);
+int32_t openrosetta_wine_exit_to_x64(OpenRosettaWineExitArgs* args);
+void openrosetta_wine_notify_memory_dirty(uint64_t addr, uint64_t size);
+uint8_t openrosetta_wine_is_processor_feature_present(uint32_t feature);
+openrosetta::wine::WineRuntime* openrosetta_wine_global_runtime(void);
+
+}  // extern "C"

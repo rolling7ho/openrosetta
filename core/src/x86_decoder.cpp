@@ -600,7 +600,7 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
     }
 
     // SSE2 packed integer / unpack: 66 0F {14, 15, 62, 76, D4, FB}
-    if ((op2 == 0x14u || op2 == 0x15u || op2 == 0x62u || op2 == 0x76u || op2 == 0xD4u || op2 == 0xFBu) &&
+    if ((op2 == 0x14u || op2 == 0x15u || op2 == 0x62u || op2 == 0x76u || op2 == 0xD4u || op2 == 0xFBu || op2 == 0xFEu) &&
         pfx.has_66) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
@@ -609,11 +609,27 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         else if (op2 == 0x62u) inst.op = InstOp::Punpckldq;
         else if (op2 == 0x76u) inst.op = InstOp::Pcmpeqd;
         else if (op2 == 0xD4u) inst.op = InstOp::Paddq;
+        else if (op2 == 0xFEu) inst.op = InstOp::Paddd;
         else inst.op = InstOp::Psubq;
         inst.op_size = 16;
         inst.op_count = 2;
         inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
         return decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1]);
+    }
+
+    // PSHUFD xmm, xmm/m128, imm8: 66 0F 70 /r ib
+    if (op2 == 0x70u && pfx.has_66) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        inst.op = InstOp::Pshufd;
+        inst.op_size = 16;
+        inst.op_count = 3;
+        inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+        if (!decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1])) return false;
+        uint8_t imm8 = 0;
+        if (!br.read_u8(imm8)) return false;
+        inst.ops[2] = make_imm(imm8, 1);
+        return true;
     }
 
     // PSLLQ / PSRLQ xmm, imm8: 66 0F 73 /6 ib, /2 ib
@@ -1229,6 +1245,8 @@ std::string_view op_name(InstOp op) {
     case InstOp::Psrlq: return "psrlq";
     case InstOp::Pextrq: return "pextrq";
     case InstOp::Pblendw: return "pblendw";
+    case InstOp::Paddd: return "paddd";
+    case InstOp::Pshufd: return "pshufd";
     }
     return "unknown";
 }

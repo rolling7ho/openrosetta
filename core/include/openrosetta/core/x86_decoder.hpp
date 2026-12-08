@@ -141,6 +141,8 @@ enum class InstOp : uint16_t {
     Psrlq,
     Pextrq,
     Pblendw,
+    Paddd,
+    Pshufd,
 };
 
 enum class CondCode : uint8_t {

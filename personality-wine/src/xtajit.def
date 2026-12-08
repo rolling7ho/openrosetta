@@ -1,0 +1,11 @@
+; Spec: ADR-004 (xtajit.dll Clean-Room 32-bit WoW64 PE Export Table)
+LIBRARY xtajit.dll
+EXPORTS
+    BTCpuProcessInit
+    BTCpuProcessTerm
+    BTCpuThreadInit
+    BTCpuThreadTerm
+    BTCpuSimulate
+    BTCpuFlushInstructionCache2
+    BTCpuNotifyMemoryDirty
+    BTCpuIsProcessorFeaturePresent

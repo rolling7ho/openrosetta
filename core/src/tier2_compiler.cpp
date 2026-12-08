@@ -125,10 +125,8 @@ void emit_compute_ea(Arm64Emitter& e, const RelocContext& rc, const DecodedInst&
         const uint64_t target = inst.address + inst.length + static_cast<uint64_t>(m.disp);
         rc.emit_mov_guest_addr(e, out_ea, target);
     } else {
-        if (m.base != X86Reg::NONE && m.index != X86Reg::NONE && m.scale != 1 &&
-            gpr_reg(static_cast<uint8_t>(m.base)) != out_ea &&
-            gpr_reg(static_cast<uint8_t>(m.index)) != out_ea) {
-            const uint8_t sh = (m.scale == 2) ? 1u : (m.scale == 4) ? 2u : 3u;
+        if (m.base != X86Reg::NONE && m.index != X86Reg::NONE) {
+            const uint8_t sh = (m.scale == 1) ? 0u : (m.scale == 2) ? 1u : (m.scale == 4) ? 2u : 3u;
             e.add_reg_lsl(true, out_ea,
                           gpr_reg(static_cast<uint8_t>(m.base)),
                           gpr_reg(static_cast<uint8_t>(m.index)), sh);
