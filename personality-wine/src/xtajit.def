@@ -6,6 +6,11 @@ EXPORTS
     BTCpuThreadInit
     BTCpuThreadTerm
     BTCpuSimulate
+    BTCpuGetContext
+    BTCpuSetContext
+    BTCpuGetBopCode
     BTCpuFlushInstructionCache2
+    BTCpuFlushInstructionCacheHeavy
     BTCpuNotifyMemoryDirty
+    BTCpuResetToConsistentState
     BTCpuIsProcessorFeaturePresent

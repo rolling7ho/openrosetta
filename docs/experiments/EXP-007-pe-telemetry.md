@@ -180,3 +180,32 @@ Re-executed read-only via `feasibility/p2-workload/exp007_pe_telemetry.py` acros
   1. **Desktop WSI Surface Initialization (`winemac.drv` + `explorer.exe`):** Staged `winemac.drv` (preserving `.drv` extension) alongside `explorer.exe` in the disposable prefix, enabling `VK_KHR_win32_surface` <-> `VK_EXT_metal_surface` surface creation (`winemac.drv/vulkan.c`).
   2. **AVX2/FMA3/BMI & SSE4.2 Dispatch:** Updated `CPUID` leaves `0`/`1`/`7` (`ecx = 0x18981201u`) and added `XGETBV` (`0F 01 D0`), SSSE3/SSE4.1/SSE4.2, VEX AVX/AVX2/FMA3, BMI1/BMI2, and the five commercial VEX instructions exercised by `vulkandriverquery64.exe` (`vinsertf128`, `vcomisd`/`vcomiss`, `vcvtdq2pd`, `vfmsub213sd`/`ss`, `vmovntdq`).
 - **Observed Live Output (Phase 1D):** Under both `WINEDEBUG=-all` and `WINEDEBUG=+vulkan`, `vulkandriverquery64.exe` completed cleanly with `rc = 0` and empty stderr under `-all`. The `+vulkan` trace (`2546` lines) recorded `deviceName:Apple M4 Pro` alongside `vkCreateInstance`, `vkCreateDevice`, `vkCreateRenderPass`, `vkCreateCommandPool`, `vkCreateShaderModule`, `vkCreatePipelineLayout`, `vkCreatePipelineCache`, `vkCreateGraphicsPipelines`, `vkDestroyDevice`, and `vkDestroyInstance`.
+
+---
+
+## 10. Phase 2D Live Progression and Graphics Telemetry Addendum (`DX12`, `WoW64 PE32`)
+
+Executed in Phase 2D using `tools/run_pe_progression.py` (disposable `/tmp/openrosetta-pe-progression-*` prefix torn down via `wineserver -k`), `benchmarks/run_d3d12_bench.py`, `test_personality_wine_pe32_wow64`, and `tools/package_gmac_runtime.py`:
+
+### 10.1 Disposable `/tmp` Commercial PE Progression (`feasibility/p2-workload/data/exp007_phase2d_progression.json`)
+
+| Stage | Target | Result | Return Code | Time (ms) | Observed Telemetry |
+|---|---|---|---:|---:|---|
+| `stage1_win64_console` | `guest_win64_console.exe` (`x86_64`) | `PASS` | `0` | `3602.78` | `OPENROSETTA_WIN64_OK\|mix=17503415412674085765\|vec=476` |
+| `stage2_win64_d3d11_gmacmetal` | `guest_win64_d3d11.exe` (`x86_64`) | `PASS` | `0` | `3663.39` | `OPENROSETTA_D3D11_OK\|adapter=Apple M4 Pro\|fl=0x0000b000\|rgba=64,128,191,255` |
+| `stage3_win64_d3d12_gmacmetal` | `guest_win64_d3d12.exe` (`x86_64`) | `PASS` | `0` | `3676.71` | `OPENROSETTA_D3D12_PASS\|adapter=Apple M4 Pro\|rgba=64,128,191,255` |
+| `stage4_win64_vulkan_kosmickrisp` | `guest_win64_vulkan_probe.exe` (`x86_64`) | `PASS` | `0` | `5187.22` | `VK_PASS\|device=Apple M4 Pro\|api=1.4.363\|elements=4096\|wsi=VK_KHR_win32_surface` |
+| `stage5_local_unpacked_x64_cmd_exe` | Local Gmac `cmd.exe` (`x86_64`, read-only copy) | Timed out | `-1` | `15006.27` | Timed out under console host startup without external bottle config |
+
+- **External Steam Bottles Status:** No external Steam bottles exist on host during Phase 2D (`external_steam_bottles_present: false`); Gmac user bottles under `~/Library/Application Support/com.rolling7ho.Gmac/` remained untouched.
+
+### 10.2 Phase 2D Direct3D 12 300-Frame Benchmark (`benchmarks/baselines/macos-27.2.1-m4pro/phase2d_d3d12_baseline.json`)
+
+- **Configuration:** `arm64ec` DXMT built with `-Denable_d3d12=true -Dwinemetal_name=gmacmetal` (`0` `x18`/`w18` instructions in `gmacmetal.dll`, `0` TEB dereferences in `d3d12.dll`), `30` warmup frames + `300` timed `256x256` `ClearRenderTargetView` frames on `Apple M4 Pro`.
+- **Measured Parity:** OpenRosetta `x86_64` PE `p50 = 0.176 ms` (`5685.0 FPS`) vs native `arm64` PE `p50 = 0.158 ms` (`6341.2 FPS`), delivering **`89.7%` FPS parity** (`>= 80%` threshold) and **`1.144x` p99 frame-time ratio** (`<= 1.50x` threshold) with identical final-frame checksum (`10800|73,219,128,255`).
+
+### 10.3 Phase 2D 32-Bit WoW64 PE32 & Packaging Readiness
+
+- `test_personality_wine_pe32_wow64` executed real `i386` PE32 console (`guest_win32_console.exe` -> `OPENROSETTA_WIN32_CONSOLE_OK|sum=5050|sse=42`) and `i386` PE32 DLL (`guest_win32_d3d11_ops.dll`) over live Apple M4 Pro Metal compute buffers mapped via `G32_BASE` (`EXP-005` Path A and Path B, `4096` elements, `0` mismatches, `tier2=8200`).
+- `tools/package_gmac_runtime.py` packaged `52` reproducible Personality B artifacts (`wine`, `wineserver`, `xtajit64.dll`/`.so`, `xtajit.dll`/`.so`, `wow64.dll`, `wow64win.dll`, `gmacmetal` DX11/DX12, `KosmicKrisp` Vulkan 1.4, Wine DLLs) with SHA-256 `manifest.json` and zero `x18` TEB accesses (`0` `x18` hits in `xtajit64.dll`, `xtajit.dll`, `gmacmetal.dll`, `wow64.dll`, `wow64win.dll`).
+

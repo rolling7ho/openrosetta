@@ -19,6 +19,8 @@
 #include <unordered_set>
 #include <vector>
 
+extern "C" struct OpenRosettaWow64RunArgs;
+
 namespace openrosetta::wine {
 
 struct WineConfig {
@@ -49,6 +51,7 @@ struct WineStats {
 using SyscallCallback = std::function<bool(core::CPUState& state)>;
 using EcTargetResolver = std::function<void*(uint64_t rip)>;
 using SehHandlerCallback = std::function<bool(WIN64_EXCEPTION_RECORD& rec, ARM64EC_NT_CONTEXT& ctx)>;
+using Wow64ThunkCallback = std::function<bool(uint32_t target_eip, core::CPUState& state)>;
 
 class WineRuntime {
 public:
@@ -115,6 +118,15 @@ public:
 
     // Invokes a guest x86_64 function using ARM64EC NT context register mapping
     bool call_x64(CHPE_V2_CPU_AREA_INFO* area, uint64_t target_rip, ARM64EC_NT_CONTEXT* ctx);
+
+    // Executes 32-bit i386 WoW64 code inside G32_BASE until stop_eip, bop_eip, or syscall exit.
+    bool run_wow64_x86_32(
+        I386_WOW64_CONTEXT& ctx,
+        uint32_t stop_eip,
+        uint32_t bop_eip = 0u,
+        ::OpenRosettaWow64RunArgs* run_args = nullptr,
+        Wow64ThunkCallback thunk_cb = nullptr
+    );
 
     // Maps an executing JIT host PC back to the corresponding x86_64 guest RIP & tier.
     bool lookup_host_pc(uint64_t host_pc, uint64_t& out_guest_rip, bool& out_is_tier2) const;
@@ -198,6 +210,8 @@ private:
     SyscallCallback syscall_cb_;
     EcTargetResolver ec_resolver_;
     SehHandlerCallback seh_cb_;
+    Wow64ThunkCallback wow64_thunk_cb_;
+    uint32_t wow64_bop_eip_ = 0u;
     std::atomic<uint64_t> guard_stack_base_{0};
     std::atomic<uint64_t> guard_stack_limit_{0};
     std::atomic<uint64_t> guard_stack_dealloc_{0};
@@ -278,6 +292,23 @@ struct OpenRosettaWineSehArgs {
     uint32_t reserved;
 };
 
+enum OpenRosettaWow64ExitStatus {
+    OPENROSETTA_WOW64_EXIT_DONE = 0,
+    OPENROSETTA_WOW64_EXIT_SYSCALL = 1,
+    OPENROSETTA_WOW64_EXIT_ERROR = 2,
+};
+
+struct OpenRosettaWow64RunArgs {
+    openrosetta::wine::I386_WOW64_CONTEXT* ctx;
+    uint32_t stop_eip;
+    uint32_t bop_eip;
+    uint32_t exit_status;
+    uint32_t syscall_num;
+    uint32_t syscall_args_ptr;
+    uint32_t reserved;
+    uint64_t g32_base;
+};
+
 int32_t openrosetta_wine_process_init(const OpenRosettaWineInitArgs* args);
 int32_t openrosetta_wine_thread_init(void);
 int32_t openrosetta_wine_begin_simulation(openrosetta::wine::CHPE_V2_CPU_AREA_INFO* area,
@@ -287,6 +318,9 @@ void openrosetta_wine_notify_memory_dirty(uint64_t addr, uint64_t size);
 void openrosetta_wine_reset_to_consistent_state(OpenRosettaWineSehArgs* args);
 int32_t openrosetta_wine_process_exceptions(OpenRosettaWineSehArgs* args);
 uint8_t openrosetta_wine_is_processor_feature_present(uint32_t feature);
+int32_t openrosetta_wine_wow64_init(OpenRosettaWow64RunArgs* args);
+int32_t openrosetta_wine_wow64_simulate(OpenRosettaWow64RunArgs* args);
+uint64_t openrosetta_wine_wow64_get_g32_base(void);
 openrosetta::wine::WineRuntime* openrosetta_wine_global_runtime(void);
 
 }  // extern "C"

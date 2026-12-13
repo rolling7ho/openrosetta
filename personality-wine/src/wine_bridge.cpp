@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -364,10 +365,10 @@ void WineRuntime::refresh_kuser_shared_data() {
     kuser_page_->TickCount.High1Time = static_cast<int32_t>(tick_ms >> 32);
 
     if (g32_base_ != 0) {
-        auto* mirror = reinterpret_cast<KUserSharedDataPage*>(g32_base_ + kWin32KuserSharedDataVA);
+        void* mirror = reinterpret_cast<void*>(g32_base_ + kWin32KuserSharedDataVA);
+        mprotect(mirror, kHostPageBytes, PROT_READ | PROT_WRITE);
         std::memcpy(mirror, kuser_page_, sizeof(KUserSharedDataPage));
-        mprotect(reinterpret_cast<void*>(g32_base_ + kWin32KuserSharedDataVA), kHostPageBytes,
-                 PROT_READ);
+        mprotect(mirror, kHostPageBytes, PROT_READ);
     }
 }
 
@@ -726,6 +727,8 @@ static_assert(offsetof(OpenRosettaWineExitArgs, ec_ret_xmm0) == 0x100,
               "OpenRosettaWineExitArgs ec_ret_xmm0 offset mismatch");
 static_assert(sizeof(OpenRosettaWineSehArgs) == 0x30,
               "OpenRosettaWineSehArgs ABI size mismatch with xtajit64_pe.c");
+static_assert(sizeof(OpenRosettaWow64RunArgs) == 0x28,
+              "OpenRosettaWow64RunArgs ABI size mismatch with xtajit_wow64_pe.c");
 
 static void populate_ec_bounce_args(uint64_t target_pc, const core::CPUState& state,
                                     OpenRosettaWineExitArgs* args) {
@@ -784,9 +787,11 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
             return syscall_cb_(state) ? 1 : 0;
         }
         if (state.exit_reason == core::ExitReason::Ud2 || state.exit_reason == core::ExitReason::Int3) {
+            const uint64_t code_va =
+                is_wow64_32 ? widen_g32_ptr(static_cast<uint32_t>(state.rip)) : state.rip;
             const uint32_t code = (state.exit_reason == core::ExitReason::Int3)
                                       ? kStatusBreakpoint
-                                      : (is_div_opcode_at(state.rip)
+                                      : (is_div_opcode_at(code_va)
                                              ? kStatusIntegerDivideByZero
                                              : kStatusIllegalInstruction);
             if (dispatch_software_exception(state, code)) {
@@ -795,9 +800,11 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
             return -1;
         }
         if (state.exit_reason == core::ExitReason::Unimplemented) {
+            const uint64_t fb_key =
+                is_wow64_32 ? (0x8000000000000000ULL | (state.rip & 0xFFFFFFFFULL)) : state.rip;
             {
                 std::unique_lock<std::shared_mutex> lk(cache_mu_);
-                tier0_fallback_rips_.insert(state.rip);
+                tier0_fallback_rips_.insert(fb_key);
             }
             stats_.tier0_steps.fetch_add(1u, std::memory_order_relaxed);
             const core::ExitReason er = core::Tier0Interpreter::step(state, mem, mode);
@@ -807,9 +814,11 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                 return syscall_cb_(state) ? 1 : 0;
             }
             if (er == core::ExitReason::Ud2 || er == core::ExitReason::Int3) {
+                const uint64_t code_va =
+                    is_wow64_32 ? widen_g32_ptr(static_cast<uint32_t>(state.rip)) : state.rip;
                 const uint32_t code = (er == core::ExitReason::Int3)
                                           ? kStatusBreakpoint
-                                          : (is_div_opcode_at(state.rip)
+                                          : (is_div_opcode_at(code_va)
                                                  ? kStatusIntegerDivideByZero
                                                  : kStatusIllegalInstruction);
                 if (dispatch_software_exception(state, code)) {
@@ -821,7 +830,9 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                 return 1;
             }
             if (exit_bounce != nullptr) {
-                const auto* b = reinterpret_cast<const uint8_t*>(state.rip);
+                const uint64_t code_va =
+                    is_wow64_32 ? widen_g32_ptr(static_cast<uint32_t>(state.rip)) : state.rip;
+                const auto* b = reinterpret_cast<const uint8_t*>(code_va);
                 std::fprintf(stderr,
                     "openrosetta_wine: exit_reason=%d rip=0x%llx bytes=%02x %02x %02x %02x %02x %02x\n",
                     static_cast<int>(er), static_cast<unsigned long long>(state.rip),
@@ -865,9 +876,20 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                 if (rc < 0) return false;
                 continue;
             }
+        } else {
+            const uint32_t eip32 = static_cast<uint32_t>(state.rip);
+            if (wow64_bop_eip_ != 0u && eip32 == wow64_bop_eip_) {
+                state.exit_reason = core::ExitReason::Syscall;
+                return true;
+            }
+            if (wow64_thunk_cb_ && wow64_thunk_cb_(eip32, state)) {
+                continue;
+            }
         }
 
         const uint64_t entry_rip = state.rip;
+        const uint64_t cache_key =
+            is_wow64_32 ? (0x8000000000000000ULL | (entry_rip & 0xFFFFFFFFULL)) : entry_rip;
         bool use_t0 = cfg_.tier0_only;
         bool smc_invalid = false;
         core::CompiledUnit cached_unit{};
@@ -881,12 +903,12 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
             auto epoch_guard = jit_arena_.enter_epoch();
             {
                 std::shared_lock<std::shared_mutex> lk(cache_mu_);
-                if (!use_t0 && tier0_fallback_rips_.contains(entry_rip)) {
+                if (!use_t0 && tier0_fallback_rips_.contains(cache_key)) {
                     use_t0 = true;
                 }
                 if (!use_t0) {
                     if (cfg_.enable_smc_guard) {
-                        auto mit = smc_meta_.find(entry_rip);
+                        auto mit = smc_meta_.find(cache_key);
                         if (mit != smc_meta_.end()) {
                             const uint64_t guest_host_va =
                                 is_wow64_32 ? widen_g32_ptr(static_cast<uint32_t>(entry_rip)) : entry_rip;
@@ -900,14 +922,14 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                     }
                     if (!smc_invalid) {
                         if (cfg_.enable_tier2) {
-                            auto t2_it = tier2_cache_.find(entry_rip);
+                            auto t2_it = tier2_cache_.find(cache_key);
                             if (t2_it != tier2_cache_.end()) {
                                 cached_unit = t2_it->second;
                                 found_t2 = true;
                             }
                         }
                         if (!found_t2) {
-                            auto t1_it = jit_cache_.find(entry_rip);
+                            auto t1_it = jit_cache_.find(cache_key);
                             if (t1_it != jit_cache_.end()) {
                                 cached_unit = t1_it->second;
                                 found_t1 = true;
@@ -938,10 +960,10 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
         if (smc_invalid) {
             std::unique_lock<std::shared_mutex> lk(cache_mu_);
             stats_.smc_invalidations.fetch_add(1u, std::memory_order_relaxed);
-            jit_cache_.erase(entry_rip);
-            tier2_cache_.erase(entry_rip);
-            tier1_hits_.erase(entry_rip);
-            smc_meta_.erase(entry_rip);
+            jit_cache_.erase(cache_key);
+            tier2_cache_.erase(cache_key);
+            tier1_hits_.erase(cache_key);
+            smc_meta_.erase(cache_key);
             found_t1 = false;
             found_t2 = false;
         }
@@ -958,9 +980,11 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                 continue;
             }
             if (er == core::ExitReason::Ud2 || er == core::ExitReason::Int3) {
+                const uint64_t code_va =
+                    is_wow64_32 ? widen_g32_ptr(static_cast<uint32_t>(state.rip)) : state.rip;
                 const uint32_t code = (er == core::ExitReason::Int3)
                                           ? kStatusBreakpoint
-                                          : (is_div_opcode_at(state.rip)
+                                          : (is_div_opcode_at(code_va)
                                                  ? kStatusIntegerDivideByZero
                                                  : kStatusIllegalInstruction);
                 if (dispatch_software_exception(state, code)) {
@@ -989,7 +1013,7 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                 core::CompiledUnit unit{};
                 if (!tier1_.compile_region(entry_rip, mem, ecfg, unit, 128, mode)) {
                     std::unique_lock<std::shared_mutex> lk(cache_mu_);
-                    tier0_fallback_rips_.insert(entry_rip);
+                    tier0_fallback_rips_.insert(cache_key);
                     continue;
                 }
                 CachedSmcMeta meta{};
@@ -1009,17 +1033,17 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                     std::unique_lock<std::shared_mutex> lk(cache_mu_);
                     if (cache_generation_.load(std::memory_order_acquire) == compile_gen) {
                         if (has_meta) {
-                            smc_meta_[entry_rip] = meta;
+                            smc_meta_[cache_key] = meta;
                         }
                         record_host_pc_block_locked(unit, false);
-                        jit_cache_.emplace(entry_rip, unit);
+                        jit_cache_.emplace(cache_key, unit);
                     }
                 }
                 cached_unit = std::move(unit);
             } else {
                 std::shared_lock<std::shared_mutex> lk(cache_mu_);
                 compile_gen = cache_generation_.load(std::memory_order_acquire);
-                auto t1_it = jit_cache_.find(entry_rip);
+                auto t1_it = jit_cache_.find(cache_key);
                 if (t1_it == jit_cache_.end()) {
                     continue;
                 }
@@ -1029,8 +1053,8 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
             uint64_t t2_gen = 0;
             if (cfg_.enable_tier2) {
                 std::unique_lock<std::shared_mutex> lk(cache_mu_);
-                if (!tier2_cache_.contains(entry_rip)) {
-                    uint32_t& hits = tier1_hits_[entry_rip];
+                if (!tier2_cache_.contains(cache_key)) {
+                    uint32_t& hits = tier1_hits_[cache_key];
                     if (++hits >= cfg_.tier2_promote_threshold) {
                         promote_t2 = true;
                         t2_gen = cache_generation_.load(std::memory_order_acquire);
@@ -1072,10 +1096,10 @@ bool WineRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip, bool is
                                 std::unique_lock<std::shared_mutex> lk(cache_mu_);
                                 if (cache_generation_.load(std::memory_order_acquire) == t2_gen) {
                                     if (has_meta2) {
-                                        smc_meta_[entry_rip] = meta2;
+                                        smc_meta_[cache_key] = meta2;
                                     }
                                     record_host_pc_block_locked(t2_unit, true);
-                                    tier2_cache_[entry_rip] = std::move(t2_unit);
+                                    tier2_cache_[cache_key] = std::move(t2_unit);
                                 }
                             }
                             stats_.tier2_entries.fetch_add(1u, std::memory_order_relaxed);
@@ -1146,6 +1170,69 @@ bool WineRuntime::call_x64(CHPE_V2_CPU_AREA_INFO* area, uint64_t target_rip,
         area->InSimulation = 0;
     }
     cpu_state_to_arm64ec_context(state, *ctx);
+    return ok;
+}
+
+bool WineRuntime::run_wow64_x86_32(
+    I386_WOW64_CONTEXT& ctx,
+    uint32_t stop_eip,
+    uint32_t bop_eip,
+    ::OpenRosettaWow64RunArgs* run_args,
+    Wow64ThunkCallback thunk_cb) {
+    if (g32_base_ == 0 && !reserve_g32_window()) {
+        if (run_args != nullptr) {
+            run_args->exit_status = OPENROSETTA_WOW64_EXIT_ERROR;
+        }
+        return false;
+    }
+    if (getenv("OPENROSETTA_G32_BASE") == nullptr) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(g32_base_));
+        setenv("OPENROSETTA_G32_BASE", buf, 1);
+    }
+
+    stats_.simulations.fetch_add(1u, std::memory_order_relaxed);
+    core::CPUState state{};
+    i386_context_to_cpu_state(ctx, g32_base_, state);
+
+    Wow64ThunkCallback prev_thunk = std::move(wow64_thunk_cb_);
+    const uint32_t prev_bop = wow64_bop_eip_;
+    wow64_thunk_cb_ = std::move(thunk_cb);
+    wow64_bop_eip_ = bop_eip;
+
+    const bool ok = execute_loop(state, static_cast<uint64_t>(stop_eip), true, nullptr);
+    if (!ok) {
+        const uint64_t host_va = widen_g32_ptr(static_cast<uint32_t>(state.rip));
+        const auto* b = (state.rip >= 0x10000ULL && host_va >= g32_base_)
+                            ? reinterpret_cast<const uint8_t*>(host_va)
+                            : nullptr;
+        std::fprintf(stderr,
+            "openrosetta_wine: wow64 abort exit_reason=%d eip=0x%llx bytes=%02x %02x %02x %02x %02x %02x\n",
+            static_cast<int>(state.exit_reason),
+            static_cast<unsigned long long>(state.rip),
+            b ? b[0] : 0, b ? b[1] : 0, b ? b[2] : 0,
+            b ? b[3] : 0, b ? b[4] : 0, b ? b[5] : 0);
+    }
+
+    wow64_thunk_cb_ = std::move(prev_thunk);
+    wow64_bop_eip_ = prev_bop;
+
+    cpu_state_to_i386_context(state, ctx);
+    if (run_args != nullptr) {
+        run_args->g32_base = g32_base_;
+        if (!ok) {
+            run_args->exit_status = OPENROSETTA_WOW64_EXIT_ERROR;
+        } else if (state.exit_reason == core::ExitReason::Syscall ||
+                   (bop_eip != 0u && static_cast<uint32_t>(state.rip) == bop_eip)) {
+            run_args->exit_status = OPENROSETTA_WOW64_EXIT_SYSCALL;
+            run_args->syscall_num = static_cast<uint32_t>(
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)]);
+            run_args->syscall_args_ptr = static_cast<uint32_t>(
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RDX)]);
+        } else {
+            run_args->exit_status = OPENROSETTA_WOW64_EXIT_DONE;
+        }
+    }
     return ok;
 }
 
@@ -1421,6 +1508,42 @@ uint8_t openrosetta_wine_is_processor_feature_present(uint32_t feature) {
     return WineRuntime::is_processor_feature_present(feature) ? 1u : 0u;
 }
 
+int32_t openrosetta_wine_wow64_init(OpenRosettaWow64RunArgs* args) {
+    WineRuntime* rt = openrosetta_wine_global_runtime();
+    if (!rt->reserve_g32_window()) {
+        return -1;
+    }
+    const uint64_t g32 = rt->g32_base();
+    if (getenv("OPENROSETTA_G32_BASE") == nullptr) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(g32));
+        setenv("OPENROSETTA_G32_BASE", buf, 1);
+    }
+    if (args != nullptr) {
+        args->g32_base = g32;
+        if (args->bop_eip == 0u) {
+            args->bop_eip = 0x7FFE1000u;
+        }
+    }
+    return 0;
+}
+
+int32_t openrosetta_wine_wow64_simulate(OpenRosettaWow64RunArgs* args) {
+    if (args == nullptr || args->ctx == nullptr) {
+        return -1;
+    }
+    WineRuntime* rt = openrosetta_wine_global_runtime();
+    return rt->run_wow64_x86_32(*args->ctx, args->stop_eip, args->bop_eip, args) ? 0 : -1;
+}
+
+uint64_t openrosetta_wine_wow64_get_g32_base(void) {
+    WineRuntime* rt = openrosetta_wine_global_runtime();
+    if (rt->g32_base() == 0) {
+        (void)rt->reserve_g32_window();
+    }
+    return rt->g32_base();
+}
+
 namespace {
 
 int32_t unix_op_init(void* args) {
@@ -1485,6 +1608,14 @@ int32_t unix_op_process_exceptions(void* args) {
     return openrosetta_wine_process_exceptions(static_cast<OpenRosettaWineSehArgs*>(args));
 }
 
+int32_t unix_op_wow64_init(void* args) {
+    return openrosetta_wine_wow64_init(static_cast<OpenRosettaWow64RunArgs*>(args));
+}
+
+int32_t unix_op_wow64_simulate(void* args) {
+    return openrosetta_wine_wow64_simulate(static_cast<OpenRosettaWow64RunArgs*>(args));
+}
+
 }  // namespace
 
 using WineUnixLibEntry = int32_t (*)(void*);
@@ -1505,9 +1636,9 @@ extern const WineUnixLibEntry __wine_unix_call_funcs[] = {
 
 __attribute__((visibility("default")))
 extern const WineUnixLibEntry __wine_unix_call_wow64_funcs[] = {
-    &unix_op_init,
+    &unix_op_wow64_init,
     &unix_op_thread_init,
-    &unix_op_begin_simulation,
+    &unix_op_wow64_simulate,
     &unix_op_exit_to_x64,
     &unix_op_notify_dirty,
     &unix_op_flush_all,

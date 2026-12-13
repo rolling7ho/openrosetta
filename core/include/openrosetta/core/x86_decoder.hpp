@@ -282,6 +282,7 @@ enum class InstOp : uint16_t {
     // SSSE3 / SSE4.1 / SSE4.2
     Pshufb,
     Pmulld,
+    Pmuludq,
     Ptest,
     Pcmpeqq,
     Pminsd,

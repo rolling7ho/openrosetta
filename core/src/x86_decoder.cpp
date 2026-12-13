@@ -718,7 +718,7 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
                          op2 == 0x6Au || op2 == 0x6Bu || op2 == 0x6Cu || op2 == 0x6Du ||
                          op2 == 0x74u || op2 == 0x75u || op2 == 0x76u || op2 == 0xD4u ||
                          op2 == 0xD5u || op2 == 0xDBu || op2 == 0xDEu || op2 == 0xDFu ||
-                         op2 == 0xE5u || op2 == 0xEBu || op2 == 0xF5u || op2 == 0xF8u ||
+                         op2 == 0xE5u || op2 == 0xEBu || op2 == 0xF4u || op2 == 0xF5u || op2 == 0xF8u ||
                          op2 == 0xF9u || op2 == 0xFAu || op2 == 0xFBu || op2 == 0xFCu ||
                          op2 == 0xFDu || op2 == 0xFEu)) ||
          (!pfx.has_66 && (op2 == 0x60u || op2 == 0x61u || op2 == 0x62u || op2 == 0x63u ||
@@ -728,7 +728,7 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
                           op2 == 0xD2u || op2 == 0xD3u || op2 == 0xD4u || op2 == 0xD5u ||
                           op2 == 0xDBu || op2 == 0xDFu || op2 == 0xE1u || op2 == 0xE2u ||
                           op2 == 0xE5u || op2 == 0xEBu || op2 == 0xEFu || op2 == 0xF1u ||
-                          op2 == 0xF2u || op2 == 0xF3u || op2 == 0xF5u || op2 == 0xF8u ||
+                          op2 == 0xF2u || op2 == 0xF3u || op2 == 0xF4u || op2 == 0xF5u || op2 == 0xF8u ||
                           op2 == 0xF9u || op2 == 0xFAu || op2 == 0xFBu || op2 == 0xFCu ||
                           op2 == 0xFDu || op2 == 0xFEu)))) {
         uint8_t modrm = 0;
@@ -771,6 +771,7 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         case 0xF1u: inst.op = InstOp::Psllw; break;
         case 0xF2u: inst.op = InstOp::Pslld; break;
         case 0xF3u: inst.op = InstOp::Psllq; break;
+        case 0xF4u: inst.op = InstOp::Pmuludq; break;
         case 0xF5u: inst.op = InstOp::Pmaddwd; break;
         case 0xF8u: inst.op = InstOp::Psubb; break;
         case 0xF9u: inst.op = InstOp::Psubw; break;
@@ -2218,6 +2219,7 @@ uint64_t defined_rflags_mask(const DecodedInst& inst) {
         return rflags::ZF | rflags::CF | rflags::SF | rflags::OF | rflags::PF | rflags::AF;
     case InstOp::Pshufb:
     case InstOp::Pmulld:
+    case InstOp::Pmuludq:
     case InstOp::Pcmpeqq:
     case InstOp::Pminsd:
     case InstOp::Pmaxsd:
@@ -2453,6 +2455,7 @@ std::string_view op_name(InstOp op) {
     case InstOp::Xgetbv: return "xgetbv";
     case InstOp::Pshufb: return "pshufb";
     case InstOp::Pmulld: return "pmulld";
+    case InstOp::Pmuludq: return "pmuludq";
     case InstOp::Ptest: return "ptest";
     case InstOp::Pcmpeqq: return "pcmpeqq";
     case InstOp::Pminsd: return "pminsd";

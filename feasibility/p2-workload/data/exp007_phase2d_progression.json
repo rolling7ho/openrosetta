@@ -1,0 +1,47 @@
+{
+  "spec": "EXP-007 Phase 2D Disposable /tmp Commercial PE Progression",
+  "required_stages_passed": true,
+  "external_steam_bottles_present": false,
+  "stages": [
+    {
+      "stage": "stage1_win64_console",
+      "ok": true,
+      "returncode": 0,
+      "elapsed_ms": 3602.78,
+      "stdout": "OPENROSETTA_WIN64_OK|tick=302339528|mix=17503415412674085765|vec=476",
+      "stderr_tail": ""
+    },
+    {
+      "stage": "stage2_win64_d3d11_gmacmetal",
+      "ok": true,
+      "returncode": 0,
+      "elapsed_ms": 3663.39,
+      "stdout": "OPENROSETTA_D3D11_OK|adapter=Apple M4 Pro|fl=0x0000b000|rgba=64,128,191,255",
+      "stderr_tail": "info:  Maximum supported feature level: D3D_FEATURE_LEVEL_11_1\ninfo:  Using feature level D3D_FEATURE_LEVEL_11_0"
+    },
+    {
+      "stage": "stage3_win64_d3d12_gmacmetal",
+      "ok": true,
+      "returncode": 0,
+      "elapsed_ms": 3676.71,
+      "stdout": "OPENROSETTA_D3D12_PASS|adapter=Apple M4 Pro|rgba=64,128,191,255",
+      "stderr_tail": ""
+    },
+    {
+      "stage": "stage4_win64_vulkan_kosmickrisp",
+      "ok": true,
+      "returncode": 0,
+      "elapsed_ms": 5187.22,
+      "stdout": "VK_PASS|device=Apple M4 Pro|api=1.4.363|vendor=0x0000106b|checksum=0xaed0edc5|elements=4096|wsi=VK_KHR_win32_surface|surf_min_imgs=3",
+      "stderr_tail": ""
+    },
+    {
+      "stage": "stage5_local_unpacked_x64_cmd_exe",
+      "ok": false,
+      "returncode": -1,
+      "elapsed_ms": 15006.27,
+      "stdout": "",
+      "stderr_tail": "Command '['/Users/ivan/Documents/Projects/gmac-workspace/worktrees/winecx-openrosetta-build/loader/wine', '/tmp/openrosetta-pe-progression-50525/tmp_cmd_x64.exe', '/c', 'echo', 'OPENROSETTA_CMD_OK']' timed out after 15 seconds"
+    }
+  ]
+}

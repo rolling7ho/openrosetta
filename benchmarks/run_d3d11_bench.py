@@ -78,7 +78,7 @@ def run_bench_exe(wine_loader: pathlib.Path, wine_build: pathlib.Path, prefix: p
                   exe_path: pathlib.Path) -> tuple[list[float], str]:
     env = os.environ.copy()
     env["WINEPREFIX"] = str(prefix)
-    env["WINEDLLOVERRIDES"] = "wineboot.exe=;dxgi,d3d11,d3d10core,winemetal=b"
+    env["WINEDLLOVERRIDES"] = "wineboot.exe=;dxgi,d3d11,d3d10core,winemetal,gmacmetal=b"
     env["WINEDEBUG"] = "-all"
     env["WINEDLLPATH"] = f"{wine_build / 'dlls'}:{wine_build / 'programs'}"
 

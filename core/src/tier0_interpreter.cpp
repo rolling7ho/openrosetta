@@ -2220,6 +2220,24 @@ ExitReason Tier0Interpreter::execute_one(const DecodedInst& inst, CPUState& st, 
         return ExitReason::None;
     }
 
+    case InstOp::Pmuludq: {
+        uint8_t a[16]{}, b[16]{}, r[16]{};
+        if (!read_xmm(st, mem, inst, inst.ops[0], a)) return ExitReason::MemoryFault;
+        if (!read_xmm(st, mem, inst, inst.ops[1], b)) return ExitReason::MemoryFault;
+        const uint8_t wb = (inst.ops[0].kind == OperandKind::Mm) ? 8u : 16u;
+        const int lanes = wb / 8;
+        for (int i = 0; i < lanes; ++i) {
+            uint32_t va = 0, vb = 0;
+            std::memcpy(&va, a + i * 8, 4);
+            std::memcpy(&vb, b + i * 8, 4);
+            const uint64_t prod = static_cast<uint64_t>(va) * static_cast<uint64_t>(vb);
+            std::memcpy(r + i * 8, &prod, 8);
+        }
+        if (!write_xmm(st, mem, inst, inst.ops[0], r, wb)) return ExitReason::MemoryFault;
+        st.rip = next_rip;
+        return ExitReason::None;
+    }
+
     case InstOp::Pmulld:
     case InstOp::Pminsd:
     case InstOp::Pmaxsd:

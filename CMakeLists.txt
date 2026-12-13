@@ -438,6 +438,11 @@ if(NOT OPENROSETTA_ASAN)
         set(GUEST_WIN64_D3D11_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d11_bench.exe")
         set(GUEST_ARM64_D3D11_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_arm64_d3d11_bench.exe")
         set(GUEST_WIN64_VULKAN_PROBE_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_vulkan_probe.exe")
+        set(GUEST_WIN64_D3D12_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d12.exe")
+        set(GUEST_WIN64_D3D12_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win64_d3d12_bench.exe")
+        set(GUEST_ARM64_D3D12_BENCH_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_arm64_d3d12_bench.exe")
+        set(GUEST_WIN32_CONSOLE_EXE "${CMAKE_CURRENT_BINARY_DIR}/guest_win32_console.exe")
+        set(GUEST_WIN32_D3D11_OPS_DLL "${CMAKE_CURRENT_BINARY_DIR}/guest_win32_d3d11_ops.dll")
 
         add_custom_command(
             OUTPUT ${XTAJIT64_DLL}
@@ -533,11 +538,66 @@ if(NOT OPENROSETTA_ASAN)
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_vulkan_probe.c
             COMMENT "Building x86_64 PE guest_win64_vulkan_probe.exe"
         )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_D3D12_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d12.c
+                    -ld3d12 -ldxgi -lkernel32
+                    -o ${GUEST_WIN64_D3D12_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d12.c
+            COMMENT "Building x86_64 PE guest_win64_d3d12.exe"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN64_D3D12_BENCH_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d12_bench.c
+                    -ld3d12 -ldxgi -lkernel32
+                    -o ${GUEST_WIN64_D3D12_BENCH_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d12_bench.c
+            COMMENT "Building x86_64 PE guest_win64_d3d12_bench.exe"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_ARM64_D3D12_BENCH_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/aarch64-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -mno-stack-arg-probe
+                    -nostdlib -Wl,-e,win64_entry
+                    -Wl,-Xlink=-filealign:65536,-Xlink=-align:65536,-Xlink=-driver
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d12_bench.c
+                    -ld3d12 -ldxgi -lkernel32
+                    -o ${GUEST_ARM64_D3D12_BENCH_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win64_d3d12_bench.c
+            COMMENT "Building aarch64 PE guest_arm64_d3d12_bench.exe"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN32_CONSOLE_EXE}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/i686-w64-mingw32-clang
+                    -O2 -Wall -Wextra -Werror -nostdlib -Wl,-e,_win32_entry@0
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win32_console.c
+                    -lkernel32
+                    -o ${GUEST_WIN32_CONSOLE_EXE}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win32_console.c
+            COMMENT "Building i386 PE32 guest_win32_console.exe"
+        )
+        add_custom_command(
+            OUTPUT ${GUEST_WIN32_D3D11_OPS_DLL}
+            COMMAND ${LLVM_MINGW_ROOT}/bin/i686-w64-mingw32-clang
+                    -shared -O2 -Wall -Wextra -Werror -nostdlib -Wl,-e,_DllMainCRTStartup@12
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win32_d3d11_ops.c
+                    -o ${GUEST_WIN32_D3D11_OPS_DLL}
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_win32_d3d11_ops.c
+            COMMENT "Building i386 PE32 guest_win32_d3d11_ops.dll"
+        )
         add_custom_target(phase1c_wine_pe_artifacts ALL DEPENDS
             ${XTAJIT64_DLL} ${XTAJIT_DLL} ${GUEST_WIN64_OPS_DLL}
             ${GUEST_WIN64_CONSOLE_EXE} ${GUEST_WIN64_D3D11_EXE}
             ${GUEST_WIN64_D3D11_BENCH_EXE} ${GUEST_ARM64_D3D11_BENCH_EXE}
-            ${GUEST_WIN64_VULKAN_PROBE_EXE}
+            ${GUEST_WIN64_VULKAN_PROBE_EXE} ${GUEST_WIN64_D3D12_EXE}
+            ${GUEST_WIN64_D3D12_BENCH_EXE} ${GUEST_ARM64_D3D12_BENCH_EXE}
+            ${GUEST_WIN32_CONSOLE_EXE} ${GUEST_WIN32_D3D11_OPS_DLL}
         )
 
         add_executable(test_personality_wine_bridge tests/test_personality_wine_bridge.cpp)
@@ -575,6 +635,7 @@ if(NOT OPENROSETTA_ASAN)
 
         set(OPENROSETTA_WINE_BUILD "${CMAKE_CURRENT_SOURCE_DIR}/../worktrees/winecx-openrosetta-build")
         set(OPENROSETTA_KOSMICKRISP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../worktrees/kosmickrisp-arm64-install")
+        set(OPENROSETTA_DXMT_DX12_INSTALL "${CMAKE_CURRENT_SOURCE_DIR}/../worktrees/dxmt-openrosetta-dx12-install")
         if(EXISTS "${OPENROSETTA_WINE_BUILD}/loader/wine" AND EXISTS "${OPENROSETTA_KOSMICKRISP_DIR}/libvulkan.1.dylib")
             add_test(
                 NAME test_personality_wine_vulkan_kosmickrisp
@@ -585,6 +646,37 @@ if(NOT OPENROSETTA_ASAN)
                         --kosmickrisp-dir ${OPENROSETTA_KOSMICKRISP_DIR}
             )
         endif()
+        if(EXISTS "${OPENROSETTA_WINE_BUILD}/loader/wine" AND EXISTS "${OPENROSETTA_DXMT_DX12_INSTALL}/aarch64-windows/d3d12.dll")
+            add_test(
+                NAME test_personality_wine_d3d12
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_personality_wine_d3d12.py
+                        --exe ${GUEST_WIN64_D3D12_EXE}
+                        --wine-build ${OPENROSETTA_WINE_BUILD}
+                        --dxmt-install ${OPENROSETTA_DXMT_DX12_INSTALL}
+            )
+        endif()
+
+        add_executable(test_personality_wine_pe32_wow64 tests/test_personality_wine_pe32_wow64.mm)
+        target_link_libraries(test_personality_wine_pe32_wow64 PRIVATE
+            openrosetta_wine "-framework Metal" "-framework Foundation"
+        )
+        target_compile_options(test_personality_wine_pe32_wow64 PRIVATE
+            $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter>
+        )
+        add_dependencies(test_personality_wine_pe32_wow64 phase1c_wine_pe_artifacts)
+        add_custom_command(TARGET test_personality_wine_pe32_wow64 POST_BUILD
+            COMMAND codesign -f -s - $<TARGET_FILE:test_personality_wine_pe32_wow64>
+        )
+        add_test(
+            NAME test_personality_wine_pe32_wow64
+            COMMAND test_personality_wine_pe32_wow64
+                    ${GUEST_WIN32_CONSOLE_EXE}
+                    ${GUEST_WIN32_D3D11_OPS_DLL}
+                    ${XTAJIT_DLL}
+                    "${OPENROSETTA_WINE_BUILD}/dlls/wow64/aarch64-windows/wow64.dll"
+                    "${OPENROSETTA_WINE_BUILD}/dlls/wow64win/aarch64-windows/wow64win.dll"
+        )
     endif()
 
     # 11. Phase 2C Multi-Threaded Hardening, Live SMC, Guest pthread/TLV, and Win64 SEH suites

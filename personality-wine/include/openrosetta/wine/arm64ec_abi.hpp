@@ -246,4 +246,90 @@ struct alignas(16) ARM64_NT_CONTEXT {
     uint64_t Wvr[2]{};
 };
 
+// Standard Windows 32-bit x86 (I386) CONTEXT layout (`0x2cc` bytes) for WoW64 xtajit.dll
+inline constexpr uint32_t kContextI386Bit = 0x00010000u;
+inline constexpr uint32_t kContextI386Full = kContextI386Bit | 0x00000007u | 0x00000020u;
+
+struct alignas(4) I386_WOW64_CONTEXT {
+    uint32_t ContextFlags = kContextI386Full;
+    uint32_t Dr0 = 0;
+    uint32_t Dr1 = 0;
+    uint32_t Dr2 = 0;
+    uint32_t Dr3 = 0;
+    uint32_t Dr6 = 0;
+    uint32_t Dr7 = 0;
+    struct {
+        uint32_t ControlWord = 0x027Fu;
+        uint32_t StatusWord = 0;
+        uint32_t TagWord = 0xFFFFu;
+        uint32_t ErrorOffset = 0;
+        uint32_t ErrorSelector = 0;
+        uint32_t DataOffset = 0;
+        uint32_t DataSelector = 0;
+        uint8_t RegisterArea[80]{};
+        uint32_t Cr0NpxState = 0;
+    } FloatSave{};
+    uint32_t SegGs = 0x2Bu;
+    uint32_t SegFs = 0x53u;
+    uint32_t SegEs = 0x2Bu;
+    uint32_t SegDs = 0x2Bu;
+    uint32_t Edi = 0;
+    uint32_t Esi = 0;
+    uint32_t Ebx = 0;
+    uint32_t Edx = 0;
+    uint32_t Ecx = 0;
+    uint32_t Eax = 0;
+    uint32_t Ebp = 0;
+    uint32_t Eip = 0;
+    uint32_t SegCs = 0x23u;
+    uint32_t EFlags = 0x202u;
+    uint32_t Esp = 0;
+    uint32_t SegSs = 0x2Bu;
+    uint8_t ExtendedRegisters[512]{};
+};
+
+static_assert(offsetof(I386_WOW64_CONTEXT, Edi) == 0x9Cu);
+static_assert(offsetof(I386_WOW64_CONTEXT, Eax) == 0xB0u);
+static_assert(offsetof(I386_WOW64_CONTEXT, Ebp) == 0xB4u);
+static_assert(offsetof(I386_WOW64_CONTEXT, Eip) == 0xB8u);
+static_assert(offsetof(I386_WOW64_CONTEXT, EFlags) == 0xC0u);
+static_assert(offsetof(I386_WOW64_CONTEXT, Esp) == 0xC4u);
+static_assert(offsetof(I386_WOW64_CONTEXT, ExtendedRegisters) == 0xCCu);
+static_assert(sizeof(I386_WOW64_CONTEXT) == 0x2CCu);
+
+inline void i386_context_to_cpu_state(const I386_WOW64_CONTEXT& ctx, uint64_t g32_base, core::CPUState& st) {
+    using core::X86Reg;
+    st.gpr[static_cast<uint8_t>(X86Reg::RAX)] = ctx.Eax;
+    st.gpr[static_cast<uint8_t>(X86Reg::RCX)] = ctx.Ecx;
+    st.gpr[static_cast<uint8_t>(X86Reg::RDX)] = ctx.Edx;
+    st.gpr[static_cast<uint8_t>(X86Reg::RBX)] = ctx.Ebx;
+    st.gpr[static_cast<uint8_t>(X86Reg::RSP)] = ctx.Esp;
+    st.gpr[static_cast<uint8_t>(X86Reg::RBP)] = ctx.Ebp;
+    st.gpr[static_cast<uint8_t>(X86Reg::RSI)] = ctx.Esi;
+    st.gpr[static_cast<uint8_t>(X86Reg::RDI)] = ctx.Edi;
+    st.rip = ctx.Eip;
+    st.rflags = (static_cast<uint64_t>(ctx.EFlags) & ~core::rflags::RESERVED1) | core::rflags::RESERVED1;
+    st.g32_base = g32_base;
+    for (size_t i = 0; i < 8u; ++i) {
+        std::memcpy(st.ymm[i], ctx.ExtendedRegisters + 160u + i * 16u, 16u);
+    }
+}
+
+inline void cpu_state_to_i386_context(const core::CPUState& st, I386_WOW64_CONTEXT& ctx) {
+    using core::X86Reg;
+    ctx.Eax = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RAX)]);
+    ctx.Ecx = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RCX)]);
+    ctx.Edx = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RDX)]);
+    ctx.Ebx = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RBX)]);
+    ctx.Esp = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RSP)]);
+    ctx.Ebp = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RBP)]);
+    ctx.Esi = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RSI)]);
+    ctx.Edi = static_cast<uint32_t>(st.gpr[static_cast<uint8_t>(X86Reg::RDI)]);
+    ctx.Eip = static_cast<uint32_t>(st.rip);
+    ctx.EFlags = static_cast<uint32_t>(st.rflags);
+    for (size_t i = 0; i < 8u; ++i) {
+        std::memcpy(ctx.ExtendedRegisters + 160u + i * 16u, st.ymm[i], 16u);
+    }
+}
+
 }  // namespace openrosetta::wine
