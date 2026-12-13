@@ -84,8 +84,20 @@ struct OpenRosettaWineExitArgs {
     uint64_t teb;
 };
 
+struct OpenRosettaWineSehArgs {
+    void* area;
+    void* rec;
+    void* amd64_ctx;
+    const void* arm_ctx;
+    uint64_t teb;
+    uint32_t out_continue;
+    uint32_t reserved;
+};
+
 _Static_assert(sizeof(struct OpenRosettaWineExitArgs) == 0x118,
                "OpenRosettaWineExitArgs ABI size mismatch");
+_Static_assert(sizeof(struct OpenRosettaWineSehArgs) == 0x30,
+               "OpenRosettaWineSehArgs ABI size mismatch");
 
 enum {
     OP_INIT = 0,
@@ -96,6 +108,8 @@ enum {
     OP_FLUSH_ALL = 5,
     OP_FEATURE_PRESENT = 6,
     OP_RESUME_X64 = 7,
+    OP_RESET_TO_CONSISTENT_STATE = 8,
+    OP_PROCESS_EXCEPTIONS = 9,
 };
 
 enum {
@@ -384,9 +398,32 @@ __declspec(dllexport) void WINAPI NotifyMemoryProtect(void* addr, SIZE_T size, U
 }
 
 __declspec(dllexport) void WINAPI ResetToConsistentState(void* rec, void* context, void* arm_ctx) {
-    (void)rec;
-    (void)context;
-    (void)arm_ctx;
+    if (!g_dispatcher || !g_unixlib_handle) {
+        return;
+    }
+    struct OpenRosettaWineSehArgs args;
+    __builtin_memset(&args, 0, sizeof(args));
+    args.area = current_cpu_area();
+    args.rec = rec;
+    args.amd64_ctx = context;
+    args.arm_ctx = arm_ctx;
+    args.teb = g_get_teb ? (uint64_t)(uintptr_t)call_get_teb() : 0ULL;
+    call_unix_dispatcher(g_unixlib_handle, OP_RESET_TO_CONSISTENT_STATE, &args);
+}
+
+__declspec(dllexport) int32_t WINAPI ProcessExceptions(void* rec, void* context, void* arm_ctx) {
+    if (!g_dispatcher || !g_unixlib_handle) {
+        return 0;
+    }
+    struct OpenRosettaWineSehArgs args;
+    __builtin_memset(&args, 0, sizeof(args));
+    args.area = current_cpu_area();
+    args.rec = rec;
+    args.amd64_ctx = context;
+    args.arm_ctx = arm_ctx;
+    args.teb = g_get_teb ? (uint64_t)(uintptr_t)call_get_teb() : 0ULL;
+    call_unix_dispatcher(g_unixlib_handle, OP_PROCESS_EXCEPTIONS, &args);
+    return args.out_continue ? 1 : 0;
 }
 
 static NTSTATUS run_bounce_loop(unsigned int initial_op, struct OpenRosettaWineExitArgs* args) {

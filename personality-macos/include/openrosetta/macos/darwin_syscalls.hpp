@@ -11,6 +11,8 @@
 
 namespace openrosetta::macos {
 
+using BsdthreadSpawner = std::function<int64_t(uint64_t func, uint64_t arg, uint64_t stack, uint64_t pthread_ptr)>;
+
 class DarwinSyscallDispatcher {
 public:
     DarwinSyscallDispatcher();
@@ -20,6 +22,7 @@ public:
     DarwinSyscallDispatcher& operator=(const DarwinSyscallDispatcher&) = delete;
 
     void set_on_concurrency_callback(std::function<void()> cb) { on_concurrency_ = std::move(cb); }
+    void set_bsdthread_create_callback(BsdthreadSpawner cb) { bsdthread_spawner_ = std::move(cb); }
 
     uint64_t host_commpage_addr() const { return reinterpret_cast<uint64_t>(commpage_); }
 
@@ -31,6 +34,7 @@ private:
     uint8_t* commpage_ = nullptr;
     size_t commpage_size_ = 4096;
     std::function<void()> on_concurrency_;
+    BsdthreadSpawner bsdthread_spawner_;
 };
 
 // Installs / removes process-wide SIGSEGV handler rewriting register-indirect

@@ -27,6 +27,7 @@ struct Tier2CodeArtifact {
     std::vector<uint64_t> extra_entry_offsets;
     std::vector<uint32_t> words;
     std::vector<AotRelocation> relocs;
+    std::vector<PcMapEntry> pc_map;
     SSAStats stats{};
     uint32_t fused_jcc_count = 0;
 };

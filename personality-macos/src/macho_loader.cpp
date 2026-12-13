@@ -266,9 +266,14 @@ uint64_t MachOLoader::resolve_tlv_address(const LoadedProgram& prog, uint64_t de
     (void)prog;
     const auto* desc = reinterpret_cast<const TLVDescriptor*>(descriptor_va);
     auto& reg = tlv_registry();
+    pthread_mutex_lock(&reg.mu);
     const uint64_t slot_id = desc->key;
-    if (slot_id == 0 || slot_id >= reg.slots.size()) return 0;
-    const auto& slot = reg.slots[slot_id];
+    if (slot_id == 0 || slot_id >= reg.slots.size()) {
+        pthread_mutex_unlock(&reg.mu);
+        return 0;
+    }
+    const TlvKeyRegistry::SlotInfo slot = reg.slots[slot_id];
+    pthread_mutex_unlock(&reg.mu);
     auto* blk = static_cast<uint8_t*>(pthread_getspecific(slot.key));
     if (blk == nullptr) {
         const size_t total = slot.tdata_size + slot.tbss_size + 64u;

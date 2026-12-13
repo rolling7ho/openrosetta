@@ -84,7 +84,28 @@ enum class SpecialKind : uint8_t {
     PosixSpawnp,
     Execve,
     CFBundleGetMainBundle,
+    PthreadCreate,
+    PthreadExit,
 };
+
+struct GuestPthreadArgs {
+    GuestThreadSpawner* spawner = nullptr;
+    uint64_t start_rip = 0;
+    uint64_t arg = 0;
+};
+
+void* guest_pthread_trampoline(void* raw) {
+    auto* a = static_cast<GuestPthreadArgs*>(raw);
+    GuestThreadSpawner* spawner = a->spawner;
+    const uint64_t start_rip = a->start_rip;
+    const uint64_t arg = a->arg;
+    delete a;
+    if (spawner == nullptr || !(*spawner)) {
+        return nullptr;
+    }
+    const uint64_t ret = (*spawner)(start_rip, arg, 0ULL, 0ULL);
+    return reinterpret_cast<void*>(ret);
+}
 
 struct ObjCParsedSig {
     SdkArgClass ret_class = SdkArgClass::Int64;
@@ -387,6 +408,7 @@ struct AbiBridge::Impl {
     core::JitArena& reverse_arena;
     GuestCallbackInvoker invoker;
     std::function<void()> on_concurrency;
+    GuestThreadSpawner thread_spawner;
     const LoadedProgram* program = nullptr;
     std::string guest_exe_path;
 
@@ -477,6 +499,10 @@ AbiBridge::~AbiBridge() {
 
 void AbiBridge::set_on_concurrency_callback(std::function<void()> cb) {
     impl_->on_concurrency = std::move(cb);
+}
+
+void AbiBridge::set_thread_spawner(GuestThreadSpawner spawner) {
+    impl_->thread_spawner = std::move(spawner);
 }
 
 void AbiBridge::set_program_context(const LoadedProgram* prog, const std::string& guest_exe_path) {
@@ -585,6 +611,10 @@ uint64_t AbiBridge::resolve_symbol(std::string_view name, bool is_weak) {
         te.kind = SpecialKind::StackChkFail;
     } else if (name == "_exit" || name == "__exit") {
         te.kind = SpecialKind::Exit;
+    } else if (name == "_pthread_create") {
+        te.kind = SpecialKind::PthreadCreate;
+    } else if (name == "_pthread_exit") {
+        te.kind = SpecialKind::PthreadExit;
     } else if (name == "_printf") {
         te.kind = SpecialKind::Printf;
         te.host_fn = reinterpret_cast<void*>(&std::printf);
@@ -1009,8 +1039,12 @@ int dispatch_posix_spawn(core::CPUState& st, bool use_path) {
 
 bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
     const uint64_t idx = (thunk_va - kThunkBase) / kThunkStride;
-    if (idx >= impl_->thunks.size()) return false;
-    const auto& entry = impl_->thunks[idx];
+    Impl::ThunkEntry entry;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (idx >= impl_->thunks.size()) return false;
+        entry = impl_->thunks[idx];
+    }
 
     // Pop return address from guest RSP (x86_64 CALL pushed it)
     const uint64_t rsp = state.gpr[static_cast<uint8_t>(core::X86Reg::RSP)];
@@ -1036,6 +1070,29 @@ bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
     case SpecialKind::StackChkFail:
         std::abort();
     case SpecialKind::Exit:
+        state.exit_reason = core::ExitReason::Returned;
+        state.exit_aux = rdi;
+        return false;
+    case SpecialKind::PthreadCreate: {
+        if (impl_->on_concurrency) impl_->on_concurrency();
+        if (!impl_->thread_spawner) {
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = static_cast<uint64_t>(ENOSYS);
+            break;
+        }
+        auto* launched = new GuestPthreadArgs{&impl_->thread_spawner, rdx, rcx};
+        const int rc = pthread_create(
+            reinterpret_cast<pthread_t*>(rdi),
+            reinterpret_cast<const pthread_attr_t*>(rsi),
+            &guest_pthread_trampoline,
+            launched);
+        if (rc != 0) {
+            delete launched;
+        }
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = static_cast<uint64_t>(rc);
+        break;
+    }
+    case SpecialKind::PthreadExit:
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = rdi;
         state.exit_reason = core::ExitReason::Returned;
         state.exit_aux = rdi;
         return false;

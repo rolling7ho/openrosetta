@@ -430,6 +430,9 @@ bool Tier1Compiler::compile_region(
     // RIP outside compiled region -> return immediately
     e.ret();
 
+    std::vector<PcMapEntry> pc_map;
+    pc_map.reserve(block.nodes.size());
+
     for (size_t idx = 0; idx < block.nodes.size(); ++idx) {
         const IRNode& node = block.nodes[idx];
         const DecodedInst& inst = node.inst;
@@ -438,6 +441,7 @@ bool Tier1Compiler::compile_region(
                                       ? ((inst.address + inst.length) & 0xFFFFFFFFULL)
                                       : (inst.address + inst.length);
         e.bind(inst_labels[idx]);
+        pc_map.push_back(PcMapEntry{static_cast<uint32_t>(e.size_bytes()), inst.address});
 
         auto load_op = [&](const Operand& op, A64Reg dst, A64Reg ea_save, bool& has_ea) {
             has_ea = false;
@@ -2068,6 +2072,7 @@ bool Tier1Compiler::compile_region(
     out_unit.end_rip = cursor;
     out_unit.code_bytes = e.size_bytes();
     out_unit.stats = block.stats;
+    out_unit.pc_map = std::move(pc_map);
     return true;
 }
 

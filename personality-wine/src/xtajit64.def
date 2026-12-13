@@ -15,6 +15,7 @@ EXPORTS
     NotifyMemoryFree
     NotifyMemoryProtect
     NotifyUnmapViewOfSection
+    ProcessExceptions
     ProcessInit
     ProcessTerm
     ResetToConsistentState

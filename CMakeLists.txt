@@ -586,4 +586,59 @@ if(NOT OPENROSETTA_ASAN)
             )
         endif()
     endif()
+
+    # 11. Phase 2C Multi-Threaded Hardening, Live SMC, Guest pthread/TLV, and Win64 SEH suites
+    set(GUEST_PTHREAD_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_pthread_x86_64")
+    add_custom_command(
+        OUTPUT ${GUEST_PTHREAD_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_pthread_x86_64.c
+                -o ${GUEST_PTHREAD_X86}
+        COMMAND codesign -f -s - ${GUEST_PTHREAD_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_pthread_x86_64.c
+        COMMENT "Building x86_64 guest_pthread_x86_64"
+    )
+    add_custom_target(guest_pthread_x86_64_target ALL DEPENDS ${GUEST_PTHREAD_X86})
+
+    add_executable(test_macos_pthread_tlv tests/test_macos_pthread_tlv.cpp)
+    target_link_libraries(test_macos_pthread_tlv PRIVATE openrosetta_macos)
+    target_compile_options(test_macos_pthread_tlv PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(test_macos_pthread_tlv guest_pthread_x86_64_target)
+    add_custom_command(TARGET test_macos_pthread_tlv POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_macos_pthread_tlv>
+    )
+    add_test(NAME test_macos_pthread_tlv COMMAND test_macos_pthread_tlv ${GUEST_PTHREAD_X86})
+
+    add_executable(test_mt_jit_epoch tests/test_mt_jit_epoch.cpp)
+    target_link_libraries(test_mt_jit_epoch PRIVATE openrosetta_wine openrosetta_core)
+    target_compile_options(test_mt_jit_epoch PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_mt_jit_epoch POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_mt_jit_epoch>
+    )
+    add_test(NAME test_mt_jit_epoch COMMAND test_mt_jit_epoch)
+
+    add_executable(test_live_smc_runtime tests/test_live_smc_runtime.cpp)
+    target_link_libraries(test_live_smc_runtime PRIVATE openrosetta_macos openrosetta_wine openrosetta_core)
+    target_compile_options(test_live_smc_runtime PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_live_smc_runtime POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_live_smc_runtime>
+    )
+    add_test(NAME test_live_smc_runtime COMMAND test_live_smc_runtime)
+
+    add_executable(test_wine_seh tests/test_wine_seh.cpp)
+    target_link_libraries(test_wine_seh PRIVATE openrosetta_wine openrosetta_core)
+    target_compile_options(test_wine_seh PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_wine_seh POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_wine_seh>
+    )
+    add_test(NAME test_wine_seh COMMAND test_wine_seh)
+else()
+    add_executable(test_mt_jit_epoch_asan tests/test_mt_jit_epoch.cpp)
+    target_include_directories(test_mt_jit_epoch_asan PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/personality-wine/include
+    )
+    target_compile_definitions(test_mt_jit_epoch_asan PRIVATE OPENROSETTA_ASAN_ENABLED=1)
+    target_link_libraries(test_mt_jit_epoch_asan PRIVATE openrosetta_macos openrosetta_core)
+    target_compile_options(test_mt_jit_epoch_asan PRIVATE -Wall -Wextra -Werror)
+    add_test(NAME test_mt_jit_epoch_asan COMMAND test_mt_jit_epoch_asan)
 endif()

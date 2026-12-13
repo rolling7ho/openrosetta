@@ -8,10 +8,16 @@
 #include "openrosetta/core/tier0_interpreter.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace openrosetta::core {
 
 extern "C" void openrosetta_jit_enter(CPUState* state, void* code);
+
+struct PcMapEntry {
+    uint32_t host_offset = 0;
+    uint64_t guest_rip = 0;
+};
 
 struct CompiledUnit {
     void* entry_code = nullptr;
@@ -19,6 +25,7 @@ struct CompiledUnit {
     uint64_t end_rip = 0;
     size_t code_bytes = 0;
     SSAStats stats{};
+    std::vector<PcMapEntry> pc_map;
 };
 
 class Tier1Compiler {

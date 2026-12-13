@@ -96,7 +96,7 @@ ExecResult run_on_tier2(JitArena& arena, const CPUState& init_state,
             void* code = arena.publish_code(art.words.data(), art.words.size());
             CHECK(code != nullptr);
             cached_unit = CompiledUnit{code, out.state.rip, art.guest_end_offset,
-                                       art.words.size() * 4u, art.stats};
+                                       art.words.size() * 4u, art.stats, art.pc_map};
         }
         out.state.exit_reason = ExitReason::None;
         Tier2Compiler::execute(out.state, cached_unit);

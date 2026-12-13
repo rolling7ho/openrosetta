@@ -58,7 +58,7 @@ bool run_region_until(
             if (out_words && step == 0) *out_words = art.words;
             void* code = arena.publish_code(art.words.data(), art.words.size());
             CHECK(code != nullptr);
-            u = CompiledUnit{code, st.rip, art.guest_end_offset, art.words.size() * 4u, art.stats};
+            u = CompiledUnit{code, st.rip, art.guest_end_offset, art.words.size() * 4u, art.stats, art.pc_map};
             st.exit_reason = ExitReason::None;
             Tier2Compiler::execute(st, u);
         }

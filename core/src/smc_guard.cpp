@@ -1,9 +1,10 @@
 // Spec: ADR-003 §4.7 & EXP-002 (Apple Silicon 16 KiB PROT_READ SIGBUS SMC Guard)
-// Spec: ARM Architecture Reference Manual (ESR_ELx WnR bit 6 for Data Abort write faults)
+// Spec: ARM Architecture Reference Manual (ESR_ELx EC=0x24/0x25 Data Abort + WnR bit 6 for esr=0x92000047)
 
 #include "openrosetta/core/smc_guard.hpp"
 
 #include <cstring>
+#include <mach/mach_time.h>
 #include <signal.h>
 #include <sys/mman.h>
 
@@ -21,12 +22,15 @@ struct TrackedPage {
     std::atomic<uint64_t> page_base{0};
     std::atomic<uint64_t> epoch{1};
     std::atomic<uint32_t> write_count{0};
+    std::atomic<uint64_t> window_start_ticks{0};
+    std::atomic<uint32_t> window_writes{0};
     std::atomic<uint8_t> state{kEmpty};
 };
 
 TrackedPage g_pages[SmcGuard::kMaxTrackedPages];
 std::atomic<uint64_t> g_sigbus_faults{0};
 std::atomic<uint64_t> g_pages_downgraded{0};
+std::atomic<uint64_t> g_one_second_ticks{0};
 std::atomic<bool> g_installed{false};
 struct sigaction g_prev_sigbus{};
 
@@ -54,6 +58,8 @@ int find_or_alloc_slot(uint64_t page_base) {
             g_pages[i].page_base.store(page_base, std::memory_order_release);
             g_pages[i].epoch.store(1, std::memory_order_release);
             g_pages[i].write_count.store(0, std::memory_order_release);
+            g_pages[i].window_start_ticks.store(0, std::memory_order_release);
+            g_pages[i].window_writes.store(0, std::memory_order_release);
             return static_cast<int>(i);
         }
         if (g_pages[i].page_base.load(std::memory_order_acquire) == page_base) {
@@ -68,24 +74,7 @@ void smc_sigbus_handler(int sig, siginfo_t* si, void* uap) {
         const uint64_t addr = reinterpret_cast<uint64_t>(si->si_addr);
         auto* uc = static_cast<ucontext_t*>(uap);
         const uint64_t esr = uc->uc_mcontext->__es.__esr;
-        const bool is_write = ((esr >> 6) & 1ULL) != 0ULL;
-        const uint64_t page_base = page_align_down(addr);
-        const int slot = find_slot(page_base);
-
-        if (is_write && slot >= 0) {
-            TrackedPage& p = g_pages[slot];
-            g_sigbus_faults.fetch_add(1, std::memory_order_relaxed);
-            p.epoch.fetch_add(1, std::memory_order_acq_rel);
-            const uint32_t wc = p.write_count.fetch_add(1, std::memory_order_acq_rel) + 1u;
-            if (wc >= SmcGuard::kHashDowngradeThreshold) {
-                uint8_t prev = p.state.exchange(kHashMode, std::memory_order_acq_rel);
-                if (prev != kHashMode) {
-                    g_pages_downgraded.fetch_add(1, std::memory_order_relaxed);
-                }
-            } else {
-                p.state.store(kDirtyWritable, std::memory_order_release);
-            }
-            (void)mprotect(reinterpret_cast<void*>(page_base), SmcGuard::kPage16K, PROT_READ | PROT_WRITE);
+        if (SmcGuard::handle_fault_if_tracked(addr, esr)) {
             return;
         }
     }
@@ -103,7 +92,49 @@ void smc_sigbus_handler(int sig, siginfo_t* si, void* uap) {
 
 }  // namespace
 
+bool SmcGuard::handle_fault_if_tracked(uint64_t addr, uint64_t esr) {
+    // Data Abort (EC=0x24 lower EL / 0x25 same EL) with WnR bit 6 (e.g. esr = 0x92000047).
+    const uint64_t ec = (esr >> 26) & 0x3FULL;
+    const bool is_write = (ec == 0x24ULL || ec == 0x25ULL) && (((esr >> 6) & 1ULL) != 0ULL);
+    const uint64_t page_base = page_align_down(addr);
+    const int slot = find_slot(page_base);
+    if (!is_write || slot < 0) return false;
+
+    TrackedPage& p = g_pages[slot];
+    g_sigbus_faults.fetch_add(1, std::memory_order_relaxed);
+    p.epoch.fetch_add(1, std::memory_order_acq_rel);
+    p.write_count.fetch_add(1, std::memory_order_relaxed);
+
+    const uint64_t now = mach_absolute_time();
+    const uint64_t one_sec = g_one_second_ticks.load(std::memory_order_relaxed);
+    const uint64_t ws = p.window_start_ticks.load(std::memory_order_relaxed);
+    uint32_t rate_writes = 0;
+    if (ws == 0 || (one_sec > 0 && now > ws && (now - ws) > one_sec)) {
+        p.window_start_ticks.store(now, std::memory_order_relaxed);
+        p.window_writes.store(1u, std::memory_order_release);
+        rate_writes = 1u;
+    } else {
+        rate_writes = p.window_writes.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+    }
+
+    if (rate_writes >= SmcGuard::kHashDowngradeThreshold) {
+        uint8_t prev = p.state.exchange(kHashMode, std::memory_order_acq_rel);
+        if (prev != kHashMode) {
+            g_pages_downgraded.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        p.state.store(kDirtyWritable, std::memory_order_release);
+    }
+    (void)mprotect(reinterpret_cast<void*>(page_base), SmcGuard::kPage16K, PROT_READ | PROT_WRITE);
+    return true;
+}
+
 bool SmcGuard::install() {
+    mach_timebase_info_data_t tb{};
+    mach_timebase_info(&tb);
+    if (tb.numer > 0) {
+        g_one_second_ticks.store((1000000000ULL * tb.denom) / tb.numer, std::memory_order_release);
+    }
     bool expected = false;
     if (!g_installed.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
         return true;
@@ -155,6 +186,24 @@ uint64_t SmcGuard::track_and_protect(uint64_t guest_rip, bool& out_hash_mode) {
     return p.epoch.load(std::memory_order_acquire);
 }
 
+uint64_t SmcGuard::track_and_protect_range(uint64_t guest_rip, size_t code_len, bool& out_hash_mode) {
+    if (code_len <= 1u) {
+        return track_and_protect(guest_rip, out_hash_mode);
+    }
+    const uint64_t start_page = page_align_down(guest_rip);
+    const uint64_t end_page = page_align_down(guest_rip + code_len - 1u);
+    uint64_t primary_epoch = 0;
+    bool any_hash = false;
+    for (uint64_t pg = start_page; pg <= end_page; pg += kPage16K) {
+        bool hm = false;
+        const uint64_t ep = track_and_protect(pg, hm);
+        if (pg == start_page) primary_epoch = ep;
+        any_hash = any_hash || hm;
+    }
+    out_hash_mode = any_hash;
+    return primary_epoch;
+}
+
 bool SmcGuard::is_valid(
     uint64_t guest_rip,
     size_t code_len,
@@ -190,6 +239,8 @@ void SmcGuard::untrack_page(uint64_t page_base) {
         g_pages[slot].page_base.store(0, std::memory_order_release);
         g_pages[slot].epoch.store(1, std::memory_order_release);
         g_pages[slot].write_count.store(0, std::memory_order_release);
+        g_pages[slot].window_start_ticks.store(0, std::memory_order_release);
+        g_pages[slot].window_writes.store(0, std::memory_order_release);
     }
 }
 
@@ -206,6 +257,8 @@ void SmcGuard::reset_for_testing() {
         g_pages[i].page_base.store(0, std::memory_order_release);
         g_pages[i].epoch.store(1, std::memory_order_release);
         g_pages[i].write_count.store(0, std::memory_order_release);
+        g_pages[i].window_start_ticks.store(0, std::memory_order_release);
+        g_pages[i].window_writes.store(0, std::memory_order_release);
     }
     g_sigbus_faults.store(0, std::memory_order_release);
     g_pages_downgraded.store(0, std::memory_order_release);

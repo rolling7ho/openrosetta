@@ -269,9 +269,18 @@ bool DarwinSyscallDispatcher::dispatch(core::CPUState& state) {
             set_bsd_result(state, static_cast<int64_t>(tid), 0);
             return true;
         }
-        case 360: {  // SYS_bsdthread_create
+        case 360: {  // SYS_bsdthread_create (func=a0, func_arg=a1, stack=a2, pthread=a3)
             if (on_concurrency_) on_concurrency_();
-            set_bsd_result(state, -1, ENOSYS);
+            if (bsdthread_spawner_) {
+                const int64_t th = bsdthread_spawner_(a0, a1, a2, a3);
+                if (th >= 0) {
+                    set_bsd_result(state, th, 0);
+                } else {
+                    set_bsd_result(state, -1, EAGAIN);
+                }
+            } else {
+                set_bsd_result(state, -1, ENOSYS);
+            }
             return true;
         }
         default:

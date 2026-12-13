@@ -19,6 +19,7 @@ struct LoadedProgram;
 // Callback invoked when native arm64 code invokes a MAP_JIT reverse trampoline
 // targeting an x86_64 guest function (qsort comparator, Clang Block invoke, ObjC IMP).
 using GuestCallbackInvoker = std::function<void(uint64_t guest_rip, core::CPUState& state)>;
+using GuestThreadSpawner = std::function<uint64_t(uint64_t guest_rip, uint64_t arg, uint64_t stack_top, uint64_t gs_base)>;
 
 enum class SdkArgClass : uint8_t {
     None = 0,
@@ -54,6 +55,7 @@ public:
 
     void set_program_context(const LoadedProgram* prog, const std::string& guest_exe_path);
     void set_on_concurrency_callback(std::function<void()> cb);
+    void set_thread_spawner(GuestThreadSpawner spawner);
 
     // Resolves external Mach-O symbol names to synthetic thunk VAs (for functions)
     // or native host pointers (for data symbols like ___stdoutp or _OBJC_CLASS_$_*).

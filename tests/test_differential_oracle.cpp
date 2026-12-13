@@ -742,7 +742,7 @@ int main(int argc, char** argv) {
                     }
                     void* code = arena.publish_code(art.words.data(), art.words.size());
                     CompiledUnit u2{code, s2.rip, art.guest_end_offset,
-                                    art.words.size() * 4u, art.stats};
+                                    art.words.size() * 4u, art.stats, art.pc_map};
                     s2.exit_reason = ExitReason::None;
                     Tier2Compiler::execute(s2, u2);
                     if (s2.exit_reason == ExitReason::Unimplemented) {

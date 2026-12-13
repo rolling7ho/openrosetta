@@ -252,6 +252,7 @@ struct ColdUnalignedStub {
     bool seq_cst_after = false;
     Label cold_lbl;
     Label resume_lbl;
+    uint64_t guest_rip = 0;
 };
 
 void emit_base_disp_load(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64Reg dst, A64Reg base_r,
@@ -1166,6 +1167,8 @@ bool Tier2Compiler::compile_region_relocatable(
             ea_cache.valid = false;
         }
         e.bind(inst_labels[idx]);
+        out_artifact.pc_map.push_back(PcMapEntry{static_cast<uint32_t>(e.size_bytes()), inst.address});
+        const size_t cold_start = cold_stubs.size();
 
         auto load_op_to = [&](const Operand& op, A64Reg dst, A64Reg ea_save, bool& has_ea) -> A64Reg {
             has_ea = false;
@@ -3167,6 +3170,9 @@ bool Tier2Compiler::compile_region_relocatable(
             emit_exit_jump(e, rc, inst.address, ExitReason::Unimplemented, epilogue);
             break;
         }
+        for (size_t ck = cold_start; ck < cold_stubs.size(); ++ck) {
+            cold_stubs[ck].guest_rip = inst.address;
+        }
         update_ea_cache_after_inst(inst);
     }
 
@@ -3198,6 +3204,9 @@ bool Tier2Compiler::compile_region_relocatable(
     // Out-of-line cold stubs for unaligned 16B-crossing FEAT_LRCPC2 / PairLoad16 accesses
     for (auto& s : cold_stubs) {
         e.bind(s.cold_lbl);
+        if (s.guest_rip != 0) {
+            out_artifact.pc_map.push_back(PcMapEntry{static_cast<uint32_t>(e.size_bytes()), s.guest_rip});
+        }
         if (s.kind == ColdUnalignedStub::Kind::Load) {
             e.ldur(s.size_bytes, s.reg0, s.base_r, static_cast<int16_t>(s.disp0));
             e.dmb(s.dmb_opt);
@@ -3241,6 +3250,7 @@ bool Tier2Compiler::compile_region(
     out_unit.end_rip = artifact.guest_end_offset;
     out_unit.code_bytes = artifact.words.size() * sizeof(uint32_t);
     out_unit.stats = artifact.stats;
+    out_unit.pc_map = std::move(artifact.pc_map);
     return true;
 }
 

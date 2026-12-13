@@ -206,4 +206,44 @@ inline void cpu_state_to_arm64ec_context(const core::CPUState& st, ARM64EC_NT_CO
     }
 }
 
+// Win32 / NTSTATUS exception codes
+inline constexpr uint32_t kStatusGuardPageViolation = 0x80000001u;
+inline constexpr uint32_t kStatusBreakpoint = 0x80000003u;
+inline constexpr uint32_t kStatusSingleStep = 0x80000004u;
+inline constexpr uint32_t kStatusAccessViolation = 0xC0000005u;
+inline constexpr uint32_t kStatusIllegalInstruction = 0xC000001Du;
+inline constexpr uint32_t kStatusIntegerDivideByZero = 0xC0000094u;
+inline constexpr uint32_t kStatusStackOverflow = 0xC00000FDu;
+
+// Clean-room Win64 EXCEPTION_RECORD layout (0x98 bytes)
+struct alignas(8) WIN64_EXCEPTION_RECORD {
+    uint32_t ExceptionCode = 0;
+    uint32_t ExceptionFlags = 0;
+    uint64_t ExceptionRecord = 0;
+    uint64_t ExceptionAddress = 0;
+    uint32_t NumberParameters = 0;
+    uint32_t Reserved = 0;
+    uint64_t ExceptionInformation[15]{};
+};
+
+static_assert(offsetof(WIN64_EXCEPTION_RECORD, ExceptionAddress) == 0x10);
+static_assert(offsetof(WIN64_EXCEPTION_RECORD, ExceptionInformation) == 0x20);
+static_assert(sizeof(WIN64_EXCEPTION_RECORD) == 0x98);
+
+// Clean-room ARM64 NT CONTEXT subset matching Windows ARM64 SEH exception context
+struct alignas(16) ARM64_NT_CONTEXT {
+    uint32_t ContextFlags = 0;
+    uint32_t Cpsr = 0;
+    uint64_t X[31]{};  // X0..X28, Fp(29), Lr(30)
+    uint64_t Sp = 0;
+    uint64_t Pc = 0;
+    Neon128 V[32]{};
+    uint32_t Fpcr = 0;
+    uint32_t Fpsr = 0;
+    uint32_t Bcr[8]{};
+    uint64_t Bvr[8]{};
+    uint32_t Wcr[2]{};
+    uint64_t Wvr[2]{};
+};
+
 }  // namespace openrosetta::wine

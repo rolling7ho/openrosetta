@@ -1,7 +1,7 @@
 #pragma once
 
 // Spec: ADR-001 (G32_BASE, mach_vm_remap zero-copy, KUSER_SHARED_DATA fallback)
-// Spec: ADR-003 & ADR-004 (Wine Personality B Dual-Tier Runtime & xtajit64/xtajit Contract)
+// Spec: ADR-003 & ADR-004 (Wine Personality B Dual-Tier Runtime, Epoch Reclamation, SEH, xtajit64 Contract)
 
 #include "openrosetta/core/cpu_state.hpp"
 #include "openrosetta/core/jit_arena.hpp"
@@ -10,11 +10,14 @@
 #include "openrosetta/core/tier2_compiler.hpp"
 #include "openrosetta/wine/arm64ec_abi.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <shared_mutex>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace openrosetta::wine {
 
@@ -38,11 +41,14 @@ struct WineStats {
     uint64_t syscalls = 0;
     uint64_t smc_invalidations = 0;
     uint64_t kuser_sigsegv_fallbacks = 0;
+    uint64_t seh_exceptions_handled = 0;
+    uint64_t guard_page_expansions = 0;
 };
 
 // Return value semantics matching Wine NTSTATUS / POSIX execution
 using SyscallCallback = std::function<bool(core::CPUState& state)>;
 using EcTargetResolver = std::function<void*(uint64_t rip)>;
+using SehHandlerCallback = std::function<bool(WIN64_EXCEPTION_RECORD& rec, ARM64EC_NT_CONTEXT& ctx)>;
 
 class WineRuntime {
 public:
@@ -76,6 +82,8 @@ public:
     void set_external_kuser_page(uint64_t host_addr);
     void set_syscall_callback(SyscallCallback cb) { syscall_cb_ = std::move(cb); }
     void set_ec_target_resolver(EcTargetResolver resolver) { ec_resolver_ = std::move(resolver); }
+    void set_seh_handler(SehHandlerCallback cb) { seh_cb_ = std::move(cb); }
+    void set_stack_bounds(uint64_t stack_base, uint64_t stack_limit, uint64_t deallocation_stack);
 
     bool is_ec_code(uint64_t rip) const;
 
@@ -88,6 +96,10 @@ public:
     // Install / remove unentitled SIGSEGV fallback for hardcoded 0x7ffe0000 accesses
     bool install_kuser_sigsegv_fallback();
     void remove_kuser_sigsegv_fallback();
+
+    // Install / remove process-wide POSIX signal trap for Win64 SEH & stack guard pages
+    bool install_seh_signal_handler();
+    void remove_seh_signal_handler();
 
     // Runs translated x86_64 execution starting from state.rip until stop_rip or clean exit
     bool execute_loop(core::CPUState& state, uint64_t stop_rip, bool is_wow64_32 = false,
@@ -104,13 +116,37 @@ public:
     // Invokes a guest x86_64 function using ARM64EC NT context register mapping
     bool call_x64(CHPE_V2_CPU_AREA_INFO* area, uint64_t target_rip, ARM64EC_NT_CONTEXT* ctx);
 
+    // Maps an executing JIT host PC back to the corresponding x86_64 guest RIP & tier.
+    bool lookup_host_pc(uint64_t host_pc, uint64_t& out_guest_rip, bool& out_is_tier2) const;
+
+    // Reconstructs full x86_64 architectural state from ARM64 fault context + CPUState*
+    // and handles Windows stack guard-page (STATUS_GUARD_PAGE_VIOLATION) expansion.
+    void reset_to_consistent_state(
+        WIN64_EXCEPTION_RECORD* rec,
+        ARM64EC_NT_CONTEXT* amd64_ctx,
+        const ARM64_NT_CONTEXT* arm_ctx,
+        uint64_t teb = 0
+    );
+
+    // Full Win64 exception dispatch wrapper: synchronizes context, handles guard pages,
+    // and invokes registered SEH handler if applicable. Returns true to continue execution.
+    bool process_exceptions(
+        CHPE_V2_CPU_AREA_INFO* area,
+        WIN64_EXCEPTION_RECORD* rec,
+        ARM64EC_NT_CONTEXT* amd64_ctx,
+        const ARM64_NT_CONTEXT* arm_ctx,
+        uint64_t teb = 0
+    );
+
     // SMC / executable cache invalidation hooks matching xtajit64 / BTCpu exports
     void invalidate_range(uint64_t addr, size_t size);
     void flush_all_caches();
 
     static bool is_processor_feature_present(uint32_t feature);
 
-    const WineStats& stats() const { return stats_; }
+    core::JitArena& jit_arena() { return jit_arena_; }
+    const core::JitArena& jit_arena() const { return jit_arena_; }
+    WineStats stats() const;
     const WineConfig& config() const { return cfg_; }
 
 private:
@@ -121,9 +157,34 @@ private:
         bool hash_mode = false;
     };
 
+    struct HostPcBlock {
+        uint64_t host_start = 0;
+        uint64_t host_end = 0;
+        uint64_t guest_start = 0;
+        bool is_tier2 = false;
+        std::vector<core::PcMapEntry> pc_map;
+    };
+
+    struct AtomicWineStats {
+        std::atomic<uint64_t> simulations{0};
+        std::atomic<uint64_t> tier1_entries{0};
+        std::atomic<uint64_t> tier2_entries{0};
+        std::atomic<uint64_t> tier0_steps{0};
+        std::atomic<uint64_t> ec_calls{0};
+        std::atomic<uint64_t> fast_forward_hits{0};
+        std::atomic<uint64_t> syscalls{0};
+        std::atomic<uint64_t> smc_invalidations{0};
+        std::atomic<uint64_t> kuser_sigsegv_fallbacks{0};
+        std::atomic<uint64_t> seh_exceptions_handled{0};
+        std::atomic<uint64_t> guard_page_expansions{0};
+    };
+
     core::ElisionConfig make_elision_config(uint64_t rip, bool is_wow64_32) const;
     void* detect_fast_forward_target(uint64_t rip) const;
     bool invoke_native_ec(uint64_t target_pc, core::CPUState& state);
+    void record_host_pc_block_locked(const core::CompiledUnit& unit, bool is_tier2);
+    bool execute_unit_with_seh(core::CPUState& state, const core::CompiledUnit& unit, bool is_tier2);
+    bool dispatch_software_exception(core::CPUState& state, uint32_t status_code);
 
     WineConfig cfg_;
     core::JitArena jit_arena_;
@@ -136,13 +197,20 @@ private:
     const uint64_t* ec_bitmap_ = nullptr;
     SyscallCallback syscall_cb_;
     EcTargetResolver ec_resolver_;
-    WineStats stats_{};
+    SehHandlerCallback seh_cb_;
+    std::atomic<uint64_t> guard_stack_base_{0};
+    std::atomic<uint64_t> guard_stack_limit_{0};
+    std::atomic<uint64_t> guard_stack_dealloc_{0};
+    AtomicWineStats stats_{};
 
+    mutable std::shared_mutex cache_mu_;
+    std::atomic<uint64_t> cache_generation_{0};
     std::unordered_map<uint64_t, core::CompiledUnit> jit_cache_;
     std::unordered_map<uint64_t, core::CompiledUnit> tier2_cache_;
     std::unordered_map<uint64_t, CachedSmcMeta> smc_meta_;
     std::unordered_map<uint64_t, uint32_t> tier1_hits_;
     std::unordered_set<uint64_t> tier0_fallback_rips_;
+    std::vector<HostPcBlock> host_pc_index_;
 };
 
 }  // namespace openrosetta::wine
@@ -160,6 +228,8 @@ enum OpenRosettaWineUnixOp {
     OPENROSETTA_WINE_UNIX_FLUSH_ALL = 5,
     OPENROSETTA_WINE_UNIX_FEATURE_PRESENT = 6,
     OPENROSETTA_WINE_UNIX_RESUME_X64 = 7,
+    OPENROSETTA_WINE_UNIX_RESET_TO_CONSISTENT_STATE = 8,
+    OPENROSETTA_WINE_UNIX_PROCESS_EXCEPTIONS = 9,
 };
 
 enum OpenRosettaWineExitStatus {
@@ -198,12 +268,24 @@ struct OpenRosettaWineExitArgs {
     uint64_t teb;
 };
 
+struct OpenRosettaWineSehArgs {
+    openrosetta::wine::CHPE_V2_CPU_AREA_INFO* area;
+    openrosetta::wine::WIN64_EXCEPTION_RECORD* rec;
+    openrosetta::wine::ARM64EC_NT_CONTEXT* amd64_ctx;
+    const openrosetta::wine::ARM64_NT_CONTEXT* arm_ctx;
+    uint64_t teb;
+    uint32_t out_continue;
+    uint32_t reserved;
+};
+
 int32_t openrosetta_wine_process_init(const OpenRosettaWineInitArgs* args);
 int32_t openrosetta_wine_thread_init(void);
 int32_t openrosetta_wine_begin_simulation(openrosetta::wine::CHPE_V2_CPU_AREA_INFO* area,
                                           uint64_t stop_rip);
 int32_t openrosetta_wine_exit_to_x64(OpenRosettaWineExitArgs* args);
 void openrosetta_wine_notify_memory_dirty(uint64_t addr, uint64_t size);
+void openrosetta_wine_reset_to_consistent_state(OpenRosettaWineSehArgs* args);
+int32_t openrosetta_wine_process_exceptions(OpenRosettaWineSehArgs* args);
 uint8_t openrosetta_wine_is_processor_feature_present(uint32_t feature);
 openrosetta::wine::WineRuntime* openrosetta_wine_global_runtime(void);
 

@@ -33,6 +33,10 @@ public:
     // and returns the current page epoch.
     static uint64_t track_and_protect(uint64_t guest_rip, bool& out_hash_mode);
 
+    // Tracks all 16 KiB pages spanned by [guest_rip, guest_rip + code_len).
+    static uint64_t track_and_protect_range(
+        uint64_t guest_rip, size_t code_len, bool& out_hash_mode);
+
     // Returns true if the translated code range [guest_rip, guest_rip + code_len) is still coherent.
     static bool is_valid(
         uint64_t guest_rip,
@@ -43,6 +47,8 @@ public:
     );
 
     static void untrack_page(uint64_t page_base);
+    // Handles a hardware write Data Abort if addr belongs to a tracked 16 KiB SMC page.
+    static bool handle_fault_if_tracked(uint64_t addr, uint64_t esr);
     static SmcStats stats();
     static void reset_for_testing();
 };
