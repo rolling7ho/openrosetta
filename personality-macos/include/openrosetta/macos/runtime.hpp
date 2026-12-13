@@ -12,6 +12,7 @@
 #include "openrosetta/macos/darwin_syscalls.hpp"
 #include "openrosetta/macos/macho_loader.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
@@ -20,9 +21,16 @@
 
 namespace openrosetta::macos {
 
+enum class TsoMode : uint8_t {
+    Strict = 0,
+    Auto = 1,
+    Off = 2,
+};
+
 struct RuntimeConfig {
     bool tier0_only = false;
     bool enable_tso = true;
+    TsoMode tso_mode = TsoMode::Strict;
     bool enable_tier2 = true;
     uint32_t tier2_promote_threshold = 4u;
     std::string aot_cache_path;
@@ -44,6 +52,7 @@ struct RuntimeStats {
     uint64_t mem_ops_elided_stack = 0;
     uint64_t mem_ops_elided_const = 0;
     uint64_t dead_flags_eliminated = 0;
+    uint64_t strict_tso_promotions = 0;
 };
 
 class MacOSRuntime {
@@ -62,6 +71,10 @@ public:
     // Re-entrant guest call invoked from native arm64 reverse trampolines.
     void call_guest(uint64_t guest_rip, core::CPUState& state);
 
+    // Promotes adaptive Auto TSO to Strict multi-threaded TSO and flushes JIT/Tier-2 caches.
+    void promote_to_strict_tso();
+    bool effective_strict_tso() const;
+
     const RuntimeStats& stats() const { return stats_; }
     const LoadedProgram& program() const { return program_; }
 
@@ -70,6 +83,7 @@ private:
     bool execute_loop(core::CPUState& state, uint64_t stop_rip);
 
     RuntimeConfig cfg_;
+    std::atomic<bool> strict_tso_promoted_{false};
     LoadedProgram program_;
     core::JitArena jit_arena_;
     core::JitArena reverse_arena_;

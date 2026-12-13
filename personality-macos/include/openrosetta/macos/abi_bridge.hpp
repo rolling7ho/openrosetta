@@ -53,6 +53,7 @@ public:
     AbiBridge& operator=(const AbiBridge&) = delete;
 
     void set_program_context(const LoadedProgram* prog, const std::string& guest_exe_path);
+    void set_on_concurrency_callback(std::function<void()> cb);
 
     // Resolves external Mach-O symbol names to synthetic thunk VAs (for functions)
     // or native host pointers (for data symbols like ___stdoutp or _OBJC_CLASS_$_*).

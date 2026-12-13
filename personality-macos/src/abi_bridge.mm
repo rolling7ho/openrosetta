@@ -386,6 +386,7 @@ struct AbiBridge::Impl {
 
     core::JitArena& reverse_arena;
     GuestCallbackInvoker invoker;
+    std::function<void()> on_concurrency;
     const LoadedProgram* program = nullptr;
     std::string guest_exe_path;
 
@@ -472,6 +473,10 @@ AbiBridge::AbiBridge(core::JitArena& reverse_jit_arena, GuestCallbackInvoker inv
 AbiBridge::~AbiBridge() {
     delete impl_;
     impl_ = nullptr;
+}
+
+void AbiBridge::set_on_concurrency_callback(std::function<void()> cb) {
+    impl_->on_concurrency = std::move(cb);
 }
 
 void AbiBridge::set_program_context(const LoadedProgram* prog, const std::string& guest_exe_path) {
@@ -829,6 +834,13 @@ void marshall_and_call_c(core::CPUState& st, void* host_fn, const SdkThunkDesc& 
     }
 }
 
+bool selector_name_is_async(SEL sel) {
+    const char* name = (sel != nullptr) ? sel_getName(sel) : nullptr;
+    if (name == nullptr) return false;
+    return std::strncmp(name, "detachNewThread", 15) == 0 ||
+           std::strncmp(name, "performSelectorInBackground", 27) == 0;
+}
+
 }  // namespace
 
 void AbiBridge::Impl::dispatch_objc(core::CPUState& st, bool is_stret, void* send_fn) {
@@ -872,6 +884,9 @@ void AbiBridge::Impl::dispatch_objc(core::CPUState& st, bool is_stret, void* sen
         }
     }
 
+    if (selector_name_is_async(sel) && impl->on_concurrency) {
+        impl->on_concurrency();
+    }
     Class cls = object_getClass(receiver);
     Method m = class_getInstanceMethod(cls, sel);
     ObjCParsedSig sig{};
@@ -1066,6 +1081,7 @@ bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
         break;
     }
     case SpecialKind::DispatchAsync: {
+        if (impl_->on_concurrency) impl_->on_concurrency();
         auto* blk = reinterpret_cast<GuestBlockLiteral*>(rsi);
         impl_->wrap_guest_block(blk);
         dispatch_async((__bridge dispatch_queue_t)reinterpret_cast<void*>(rdi),
@@ -1192,9 +1208,19 @@ bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
         break;
     }
     case SpecialKind::SdkTable:
+        if (impl_->on_concurrency &&
+            (entry.name == "_pthread_create" || entry.name == "_dispatch_group_async" ||
+             entry.name == "_dispatch_after")) {
+            impl_->on_concurrency();
+        }
         marshall_and_call_c(state, entry.host_fn, *entry.sdk);
         break;
     case SpecialKind::GenericDlSym: {
+        if (impl_->on_concurrency &&
+            (entry.name == "_pthread_create" || entry.name == "_dispatch_group_async" ||
+             entry.name == "_dispatch_after")) {
+            impl_->on_concurrency();
+        }
         static constexpr SdkThunkDesc kDefaultGeneric{
             "", SdkArgClass::Int64, 6u, false,
             {SdkArgClass::Int64, SdkArgClass::Int64, SdkArgClass::Int64,

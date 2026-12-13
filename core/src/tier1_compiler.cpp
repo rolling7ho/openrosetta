@@ -139,12 +139,12 @@ void emit_mem_load(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg d
         }
         // Guard against FEAT_LRCPC2 LDAPUR SIGBUS on unaligned 16B-crossing loads
         const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
-        for (uint8_t b = 0; b < align_bits; ++b) {
-            e.tbnz_rel(ea, b, static_cast<int32_t>(align_bits - b) + 2);
-        }
+        Label fallback, done;
+        e.and_imm_lowbits(true, A64Reg::X16, ea, align_bits);
+        e.cbnz(true, A64Reg::X16, fallback);
         e.ldapur(size_bytes, dst, ea, 0);
-        Label done;
         e.b(done);
+        e.bind(fallback);
         e.ldr_uoff(size_bytes, dst, ea, 0);
         e.dmb(order == MemOrder::SeqCst ? A64DmbOpt::ISH : A64DmbOpt::ISHLD);
         e.bind(done);
@@ -160,12 +160,12 @@ void emit_mem_store(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg 
             return;
         }
         const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
-        for (uint8_t b = 0; b < align_bits; ++b) {
-            e.tbnz_rel(ea, b, static_cast<int32_t>(align_bits - b) + 2);
-        }
+        Label fallback, done;
+        e.and_imm_lowbits(true, A64Reg::X16, ea, align_bits);
+        e.cbnz(true, A64Reg::X16, fallback);
         e.stlur(size_bytes, src, ea, 0);
-        Label done;
         e.b(done);
+        e.bind(fallback);
         e.dmb(A64DmbOpt::ISH);
         e.str_uoff(size_bytes, src, ea, 0);
         if (order == MemOrder::SeqCst) {

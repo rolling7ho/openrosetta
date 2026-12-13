@@ -1,6 +1,7 @@
 // Spec: ADR-006 (EXP-013 Real x86_64 Objective-C/CoreGraphics/Blocks Guest + Sub-25ns Cached Thunk Gate)
 
 #include "openrosetta/macos/abi_bridge.hpp"
+#include "openrosetta/macos/runtime.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -58,6 +59,19 @@ int main(int argc, char** argv) {
 
     const double p50_ns = openrosetta::macos::AbiBridge::benchmark_cached_objc_stret_ns(100, 1000);
     CHECK(p50_ns <= 25.0);
+
+    {
+        openrosetta::macos::RuntimeConfig acfg{};
+        acfg.enable_tso = true;
+        acfg.tso_mode = openrosetta::macos::TsoMode::Auto;
+        openrosetta::macos::MacOSRuntime art(acfg);
+        CHECK(!art.effective_strict_tso());
+        art.promote_to_strict_tso();
+        CHECK(art.effective_strict_tso());
+        CHECK(art.stats().strict_tso_promotions == 1u);
+        art.promote_to_strict_tso();  // Idempotent
+        CHECK(art.stats().strict_tso_promotions == 1u);
+    }
 
     std::printf("test_personality_macos_objc: PASS (Tier-1 == x86_64, cached_objc_p50=%.2f ns)\n", p50_ns);
     return 0;

@@ -301,10 +301,40 @@ if(NOT OPENROSETTA_ASAN)
         COMMAND codesign -f -s - ${BENCH_KERNELS_X86}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_kernels_x86_64.c
     )
+    set(BENCH_K3_X86 "${CMAKE_CURRENT_BINARY_DIR}/bench_k3_x86_64")
+    add_custom_command(
+        OUTPUT ${BENCH_K3_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror -lpthread
+                ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_k3_x86_64.c
+                -o ${BENCH_K3_X86}
+        COMMAND codesign -f -s - ${BENCH_K3_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_k3_x86_64.c
+    )
+    set(BENCH_K3_ARM64 "${CMAKE_CURRENT_BINARY_DIR}/bench_k3_arm64")
+    add_custom_command(
+        OUTPUT ${BENCH_K3_ARM64}
+        COMMAND /usr/bin/clang -arch arm64 -O2 -Wall -Wextra -Werror -lpthread
+                ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_k3_x86_64.c
+                -o ${BENCH_K3_ARM64}
+        COMMAND codesign -f -s - ${BENCH_K3_ARM64}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/guests/bench_k3_x86_64.c
+    )
+    add_executable(bench_k3_spsc benchmarks/bench_k3_spsc.cpp)
+    target_link_libraries(bench_k3_spsc PRIVATE openrosetta_core)
+    target_compile_options(bench_k3_spsc PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET bench_k3_spsc POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:bench_k3_spsc>
+    )
+    add_executable(bench_avx2_fma benchmarks/bench_avx2_fma.cpp)
+    target_link_libraries(bench_avx2_fma PRIVATE openrosetta_core)
+    target_compile_options(bench_avx2_fma PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET bench_avx2_fma POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:bench_avx2_fma>
+    )
     add_custom_target(phase1b_guests ALL DEPENDS
         ${GUEST_LIB_X86} ${GUEST_CLI_X86} ${GUEST_CLI_LEGACY_X86} ${GUEST_OBJC_X86} ${GUEST_APPKIT_X86}
         ${GUEST_SPAWN_PARENT_X86} ${GUEST_SPAWN_CHILD_X86} ${NATIVE_GRANDCHILD_ARM64}
-        ${BENCH_KERNELS_X86}
+        ${BENCH_KERNELS_X86} ${BENCH_K3_X86} ${BENCH_K3_ARM64}
     )
 
     add_executable(test_personality_macos_cli tests/test_personality_macos_cli.cpp)

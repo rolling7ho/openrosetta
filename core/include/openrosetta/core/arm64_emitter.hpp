@@ -129,6 +129,7 @@ public:
     // NEON 128-bit load/store & FP/SIMD operations (ARM DDI 0487 C7.2)
     void fmov_d_to_x(A64Reg rd, uint8_t vn);
     void fmov_x_to_d(uint8_t vd, A64Reg rn);
+    void umov_x_d1(A64Reg rd, uint8_t vn);
     void cnt_v_8b(uint8_t vd, uint8_t vn);
     void addv_b_8b(uint8_t vd, uint8_t vn);
     void ldr_q_uoff(uint8_t vt, A64Reg rn, uint32_t byte_offset);
@@ -181,6 +182,7 @@ public:
     void b_cond(A64Cond cond, Label& lbl);
     void cbz(bool is64, A64Reg rt, Label& lbl);
     void cbnz(bool is64, A64Reg rt, Label& lbl);
+    void tbnz(A64Reg rt, uint8_t bit, Label& lbl);
     void tbnz_rel(A64Reg rt, uint8_t bit, int32_t imm14_words);
     void blr(A64Reg rn);
     void br(A64Reg rn);
@@ -198,7 +200,9 @@ private:
         bool cbz_nz;
         bool cbz_is64;
         A64Reg cbz_rt;
-        bool resolved;
+        bool is_tbnz = false;
+        uint8_t tbnz_bit = 0;
+        bool resolved = false;
     };
     static uint32_t encode_branch(const BranchPatch& p, size_t target_index);
     std::vector<BranchPatch> patches_;

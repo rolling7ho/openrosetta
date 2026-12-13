@@ -31,6 +31,12 @@ void Arm64Emitter::check_no_x18(A64Reg r) {
 
 uint32_t Arm64Emitter::encode_branch(const BranchPatch& p, size_t target_index) {
     const int64_t diff = static_cast<int64_t>(target_index) - static_cast<int64_t>(p.index);
+    if (p.is_tbnz) {
+        const uint32_t b5 = (static_cast<uint32_t>(p.tbnz_bit) >> 5) & 1u;
+        const uint32_t b40 = static_cast<uint32_t>(p.tbnz_bit) & 31u;
+        const uint32_t imm14 = static_cast<uint32_t>(diff) & 0x3FFFu;
+        return (b5 << 31) | 0x37000000u | (b40 << 19) | (imm14 << 5) | rnum(p.cbz_rt);
+    }
     if (p.is_cbz) {
         const uint32_t sf = p.cbz_is64 ? (1u << 31) : 0u;
         const uint32_t op = p.cbz_nz ? (1u << 24) : 0u;
@@ -421,6 +427,10 @@ void Arm64Emitter::fmov_x_to_d(uint8_t vd, A64Reg rn) {
     emit(0x9E670000u | (rnum(rn) << 5) | static_cast<uint32_t>(vd & 31u));
 }
 
+void Arm64Emitter::umov_x_d1(A64Reg rd, uint8_t vn) {
+    emit(0x4E183C00u | (static_cast<uint32_t>(vn & 31u) << 5) | rnum(rd));
+}
+
 void Arm64Emitter::cnt_v_8b(uint8_t vd, uint8_t vn) {
     emit(0x0E205800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
 }
@@ -545,7 +555,7 @@ void Arm64Emitter::ins_d0(uint8_t vd, uint8_t vn) {
 }
 
 void Arm64Emitter::b(Label& lbl) {
-    BranchPatch p{code_.size(), false, A64Cond::AL, false, false, false, A64Reg::X0, false};
+    BranchPatch p{code_.size(), false, A64Cond::AL, false, false, false, A64Reg::X0, false, 0, false};
     if (lbl.bound_index != SIZE_MAX) {
         emit(encode_branch(p, lbl.bound_index));
     } else {
@@ -556,7 +566,7 @@ void Arm64Emitter::b(Label& lbl) {
 }
 
 void Arm64Emitter::b_cond(A64Cond cond, Label& lbl) {
-    BranchPatch p{code_.size(), true, cond, false, false, false, A64Reg::X0, false};
+    BranchPatch p{code_.size(), true, cond, false, false, false, A64Reg::X0, false, 0, false};
     if (lbl.bound_index != SIZE_MAX) {
         emit(encode_branch(p, lbl.bound_index));
     } else {
@@ -568,7 +578,7 @@ void Arm64Emitter::b_cond(A64Cond cond, Label& lbl) {
 
 void Arm64Emitter::cbz(bool is64, A64Reg rt, Label& lbl) {
     check_no_x18(rt);
-    BranchPatch p{code_.size(), false, A64Cond::AL, true, false, is64, rt, false};
+    BranchPatch p{code_.size(), false, A64Cond::AL, true, false, is64, rt, false, 0, false};
     if (lbl.bound_index != SIZE_MAX) {
         emit(encode_branch(p, lbl.bound_index));
     } else {
@@ -580,13 +590,25 @@ void Arm64Emitter::cbz(bool is64, A64Reg rt, Label& lbl) {
 
 void Arm64Emitter::cbnz(bool is64, A64Reg rt, Label& lbl) {
     check_no_x18(rt);
-    BranchPatch p{code_.size(), false, A64Cond::AL, true, true, is64, rt, false};
+    BranchPatch p{code_.size(), false, A64Cond::AL, true, true, is64, rt, false, 0, false};
     if (lbl.bound_index != SIZE_MAX) {
         emit(encode_branch(p, lbl.bound_index));
     } else {
         lbl.fixup_indices.push_back(patches_.size());
         patches_.push_back(p);
         emit(0x35000000u);
+    }
+}
+
+void Arm64Emitter::tbnz(A64Reg rt, uint8_t bit, Label& lbl) {
+    check_no_x18(rt);
+    BranchPatch p{code_.size(), false, A64Cond::AL, false, false, false, rt, true, bit, false};
+    if (lbl.bound_index != SIZE_MAX) {
+        emit(encode_branch(p, lbl.bound_index));
+    } else {
+        lbl.fixup_indices.push_back(patches_.size());
+        patches_.push_back(p);
+        emit(0x37000000u);
     }
 }
 

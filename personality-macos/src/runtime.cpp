@@ -42,15 +42,34 @@ MacOSRuntime::MacOSRuntime(RuntimeConfig cfg)
       abi_(reverse_arena_, [this](uint64_t guest_rip, core::CPUState& st) {
           this->call_guest(guest_rip, st);
       }),
-      guest_stack_(kGuestStackBytes, 0) {}
+      guest_stack_(kGuestStackBytes, 0) {
+    syscalls_.set_on_concurrency_callback([this]() { this->promote_to_strict_tso(); });
+    abi_.set_on_concurrency_callback([this]() { this->promote_to_strict_tso(); });
+}
 
 MacOSRuntime::~MacOSRuntime() {
     remove_commpage_sigsegv_guard();
 }
 
+bool MacOSRuntime::effective_strict_tso() const {
+    if (!cfg_.enable_tso || cfg_.tso_mode == TsoMode::Off) return false;
+    if (cfg_.tso_mode == TsoMode::Strict) return true;
+    return strict_tso_promoted_.load(std::memory_order_acquire);
+}
+
+void MacOSRuntime::promote_to_strict_tso() {
+    if (cfg_.tso_mode == TsoMode::Auto && cfg_.enable_tso &&
+        !strict_tso_promoted_.exchange(true, std::memory_order_seq_cst)) {
+        jit_cache_.clear();
+        tier2_cache_.clear();
+        tier1_hits_.clear();
+        ++stats_.strict_tso_promotions;
+    }
+}
+
 core::ElisionConfig MacOSRuntime::make_elision_config(uint64_t rip) const {
     core::ElisionConfig ecfg{};
-    ecfg.enable_tso = cfg_.enable_tso;
+    ecfg.enable_tso = effective_strict_tso();
     ecfg.elide_local_stack = true;
     ecfg.elide_const_ro = true;
     ecfg.rewrite_special_pages = true;
@@ -89,12 +108,13 @@ bool MacOSRuntime::load_executable(const std::string& path, LoadError& out_err, 
         const uint64_t img_end = img_base + img0.mapped_size;
         const core::AotHash128 bin_hash = core::AotCache::compute_binary_hash(img0.file_bytes);
 
+        const bool use_strict_tso = effective_strict_tso();
         const uint64_t t0 = now_us();
         core::AotLoadStats load_stats{};
         bool loaded = core::AotCache::load_into_arena(
             cfg_.aot_cache_path,
             bin_hash,
-            cfg_.enable_tso,
+            use_strict_tso,
             img_base,
             jit_arena_,
             tier2_cache_,
@@ -136,7 +156,7 @@ bool MacOSRuntime::load_executable(const std::string& path, LoadError& out_err, 
                 loaded = core::AotCache::load_into_arena(
                     cfg_.aot_cache_path,
                     bin_hash,
-                    cfg_.enable_tso,
+                    use_strict_tso,
                     img_base,
                     jit_arena_,
                     tier2_cache_,

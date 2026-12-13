@@ -6,6 +6,7 @@
 #include "openrosetta/core/jit_arena.hpp"
 #include "openrosetta/core/tier0_interpreter.hpp"
 #include "openrosetta/core/tier1_compiler.hpp"
+#include "openrosetta/core/tier2_compiler.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -46,7 +47,8 @@ void spin_barrier_finish(SyncEpoch& ep) {
 //   T0: mov [rdi], 1; mov [rsi], 1      (RDI=&x, RSI=&y)
 //   T1: mov rax, [rsi]; mov rbx, [rdi]  (RAX=r0, RBX=r1)
 // Forbidden in x86-TSO: r0 == 1 && r1 == 0
-uint64_t run_mp(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
+template <typename CompilerT>
+uint64_t run_mp(CompilerT& comp, const ElisionConfig& cfg, uint64_t iters) {
     static constexpr uint8_t kT0[] = {
         0x48, 0xC7, 0x07, 0x01, 0x00, 0x00, 0x00,  // mov qword ptr [rdi], 1
         0x48, 0xC7, 0x06, 0x01, 0x00, 0x00, 0x00,  // mov qword ptr [rsi], 1
@@ -75,7 +77,7 @@ uint64_t run_mp(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
             s.gpr[static_cast<uint8_t>(X86Reg::RSI)] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[static_cast<uint8_t>(X86Reg::RSP)] = reinterpret_cast<uint64_t>(stack0 + 64);
             s.rip = u0.start_rip;
-            Tier1Compiler::execute(s, u0);
+            CompilerT::execute(s, u0);
             spin_barrier_finish(ep);
         }
     });
@@ -88,7 +90,7 @@ uint64_t run_mp(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
             s.gpr[static_cast<uint8_t>(X86Reg::RSI)] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[static_cast<uint8_t>(X86Reg::RSP)] = reinterpret_cast<uint64_t>(stack1 + 64);
             s.rip = u1.start_rip;
-            Tier1Compiler::execute(s, u1);
+            CompilerT::execute(s, u1);
             r0 = s.gpr[static_cast<uint8_t>(X86Reg::RAX)];
             r1 = s.gpr[static_cast<uint8_t>(X86Reg::RBX)];
             spin_barrier_finish(ep);
@@ -114,7 +116,8 @@ uint64_t run_mp(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
 //   T0: mov rax, [rdi]; mov [rsi], 1
 //   T1: mov rbx, [rsi]; mov [rdi], 1
 // Forbidden in x86-TSO: r0 == 1 && r1 == 1
-uint64_t run_lb(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
+template <typename CompilerT>
+uint64_t run_lb(CompilerT& comp, const ElisionConfig& cfg, uint64_t iters) {
     static constexpr uint8_t kT0[] = {
         0x48, 0x8B, 0x07,                          // mov rax, [rdi]
         0x48, 0xC7, 0x06, 0x01, 0x00, 0x00, 0x00,  // mov qword ptr [rsi], 1
@@ -143,7 +146,7 @@ uint64_t run_lb(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(stack0 + 64);
             s.rip = u0.start_rip;
-            Tier1Compiler::execute(s, u0);
+            CompilerT::execute(s, u0);
             r0 = s.gpr[0];
             spin_barrier_finish(ep);
         }
@@ -156,7 +159,7 @@ uint64_t run_lb(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(stack1 + 64);
             s.rip = u1.start_rip;
-            Tier1Compiler::execute(s, u1);
+            CompilerT::execute(s, u1);
             r1 = s.gpr[3];
             spin_barrier_finish(ep);
         }
@@ -181,7 +184,8 @@ uint64_t run_lb(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
 //   T0: mov [rdi], 1; mov [rsi], 2
 //   T1: mov [rsi], 1; mov [rdi], 2
 // Forbidden in x86-TSO: final x == 1 && y == 1
-uint64_t run_2p2w(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
+template <typename CompilerT>
+uint64_t run_2p2w(CompilerT& comp, const ElisionConfig& cfg, uint64_t iters) {
     static constexpr uint8_t kT0[] = {
         0x48, 0xC7, 0x07, 0x01, 0x00, 0x00, 0x00,
         0x48, 0xC7, 0x06, 0x02, 0x00, 0x00, 0x00,
@@ -209,7 +213,7 @@ uint64_t run_2p2w(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters)
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(stack0 + 64);
             s.rip = u0.start_rip;
-            Tier1Compiler::execute(s, u0);
+            CompilerT::execute(s, u0);
             spin_barrier_finish(ep);
         }
     });
@@ -221,7 +225,7 @@ uint64_t run_2p2w(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters)
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(stack1 + 64);
             s.rip = u1.start_rip;
-            Tier1Compiler::execute(s, u1);
+            CompilerT::execute(s, u1);
             spin_barrier_finish(ep);
         }
     });
@@ -245,7 +249,8 @@ uint64_t run_2p2w(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters)
 //   T0: mov [rdi], 1; mfence; mov rax, [rsi]
 //   T1: mov [rsi], 1; mfence; mov rbx, [rdi]
 // Forbidden in x86-TSO: r0 == 0 && r1 == 0
-uint64_t run_sb_mfence(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
+template <typename CompilerT>
+uint64_t run_sb_mfence(CompilerT& comp, const ElisionConfig& cfg, uint64_t iters) {
     static constexpr uint8_t kT0[] = {
         0x48, 0xC7, 0x07, 0x01, 0x00, 0x00, 0x00,  // mov [rdi], 1
         0x0F, 0xAE, 0xF0,                          // mfence
@@ -276,7 +281,7 @@ uint64_t run_sb_mfence(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t i
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(stack0 + 64);
             s.rip = u0.start_rip;
-            Tier1Compiler::execute(s, u0);
+            CompilerT::execute(s, u0);
             r0 = s.gpr[0];
             spin_barrier_finish(ep);
         }
@@ -289,7 +294,7 @@ uint64_t run_sb_mfence(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t i
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(stack1 + 64);
             s.rip = u1.start_rip;
-            Tier1Compiler::execute(s, u1);
+            CompilerT::execute(s, u1);
             r1 = s.gpr[3];
             spin_barrier_finish(ep);
         }
@@ -316,7 +321,8 @@ uint64_t run_sb_mfence(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t i
 //   T2: mov rax, [rdi]; mov rbx, [rsi]
 //   T3: mov rcx, [rsi]; mov rdx, [rdi]
 // Forbidden in x86-TSO: (r0==1 && r1==0 && r2==1 && r3==0)
-uint64_t run_iriw(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters) {
+template <typename CompilerT>
+uint64_t run_iriw(CompilerT& comp, const ElisionConfig& cfg, uint64_t iters) {
     static constexpr uint8_t kW0[] = {0x48, 0xC7, 0x07, 0x01, 0x00, 0x00, 0x00, 0xC3};
     static constexpr uint8_t kW1[] = {0x48, 0xC7, 0x06, 0x01, 0x00, 0x00, 0x00, 0xC3};
     static constexpr uint8_t kR2[] = {0x48, 0x8B, 0x07, 0x48, 0x8B, 0x1E, 0xC3};
@@ -342,7 +348,7 @@ uint64_t run_iriw(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters)
             s.gpr[6] = reinterpret_cast<uint64_t>(&slots.y);
             s.gpr[4] = reinterpret_cast<uint64_t>(st_buf[id] + 64);
             s.rip = u.start_rip;
-            Tier1Compiler::execute(s, u);
+            CompilerT::execute(s, u);
             if (oA) *oA = s.gpr[rA];
             if (oB) *oB = s.gpr[rB];
             spin_barrier_finish(ep);
@@ -372,7 +378,8 @@ uint64_t run_iriw(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t iters)
 }
 
 // 6. LOCK XADD atomic stress (2 threads * 500,000 increments = 1,000,000)
-uint64_t run_lock_xadd(Tier1Compiler& comp, const ElisionConfig& cfg, uint64_t per_thread) {
+template <typename CompilerT>
+uint64_t run_lock_xadd(CompilerT& comp, const ElisionConfig& cfg, uint64_t per_thread) {
     // mov rax, 1; lock xadd [rdi], rax; dec rcx; jnz loop; ret
     static constexpr uint8_t kInc[] = {
         0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00,  // mov rax, 1
@@ -417,38 +424,58 @@ int main(int argc, char** argv) {
         else if (arg == "--iters" && i + 1 < argc) iters = std::stoull(argv[++i]);
     }
 
-    JitArena arena(1024 * 1024);
+    JitArena arena(2 * 1024 * 1024);
     CHECK(arena.valid());
-    Tier1Compiler compiler(arena);
+    Tier1Compiler t1(arena);
+    Tier2Compiler t2(arena);
 
     ElisionConfig tso_cfg{};
     tso_cfg.enable_tso = true;
 
-    const uint64_t f_mp = run_mp(compiler, tso_cfg, iters);
-    const uint64_t f_lb = run_lb(compiler, tso_cfg, iters);
-    const uint64_t f_2p2w = run_2p2w(compiler, tso_cfg, iters);
-    const uint64_t f_sbf = run_sb_mfence(compiler, tso_cfg, iters);
-    const uint64_t f_iriw = run_iriw(compiler, tso_cfg, iters);
-    const uint64_t lock_sum = run_lock_xadd(compiler, tso_cfg, 500'000);
+    const uint64_t f1_mp = run_mp(t1, tso_cfg, iters);
+    const uint64_t f1_lb = run_lb(t1, tso_cfg, iters);
+    const uint64_t f1_2p2w = run_2p2w(t1, tso_cfg, iters);
+    const uint64_t f1_sbf = run_sb_mfence(t1, tso_cfg, iters);
+    const uint64_t f1_iriw = run_iriw(t1, tso_cfg, iters);
+    const uint64_t lock1_sum = run_lock_xadd(t1, tso_cfg, 500'000);
+
+    const uint64_t f2_mp = run_mp(t2, tso_cfg, iters);
+    const uint64_t f2_lb = run_lb(t2, tso_cfg, iters);
+    const uint64_t f2_2p2w = run_2p2w(t2, tso_cfg, iters);
+    const uint64_t f2_sbf = run_sb_mfence(t2, tso_cfg, iters);
+    const uint64_t f2_iriw = run_iriw(t2, tso_cfg, iters);
+    const uint64_t lock2_sum = run_lock_xadd(t2, tso_cfg, 500'000);
 
     std::printf(
-        "test_tso_litmus (Software TSO, N=%llu/test): MP=%llu LB=%llu 2+2W=%llu SB+MFENCE=%llu IRIW=%llu LOCK_XADD=%llu/1000000\n",
+        "test_tso_litmus Tier1 (N=%llu/test): MP=%llu LB=%llu 2+2W=%llu SB+MFENCE=%llu IRIW=%llu LOCK_XADD=%llu/1000000\n",
         (unsigned long long)iters,
-        (unsigned long long)f_mp,
-        (unsigned long long)f_lb,
-        (unsigned long long)f_2p2w,
-        (unsigned long long)f_sbf,
-        (unsigned long long)f_iriw,
-        (unsigned long long)lock_sum
+        (unsigned long long)f1_mp,
+        (unsigned long long)f1_lb,
+        (unsigned long long)f1_2p2w,
+        (unsigned long long)f1_sbf,
+        (unsigned long long)f1_iriw,
+        (unsigned long long)lock1_sum
+    );
+    std::printf(
+        "test_tso_litmus Tier2 (N=%llu/test): MP=%llu LB=%llu 2+2W=%llu SB+MFENCE=%llu IRIW=%llu LOCK_XADD=%llu/1000000\n",
+        (unsigned long long)iters,
+        (unsigned long long)f2_mp,
+        (unsigned long long)f2_lb,
+        (unsigned long long)f2_2p2w,
+        (unsigned long long)f2_sbf,
+        (unsigned long long)f2_iriw,
+        (unsigned long long)lock2_sum
     );
 
-    CHECK(f_mp == 0 && f_lb == 0 && f_2p2w == 0 && f_sbf == 0 && f_iriw == 0);
-    CHECK(lock_sum == 1'000'000);
+    CHECK(f1_mp == 0 && f1_lb == 0 && f1_2p2w == 0 && f1_sbf == 0 && f1_iriw == 0);
+    CHECK(lock1_sum == 1'000'000);
+    CHECK(f2_mp == 0 && f2_lb == 0 && f2_2p2w == 0 && f2_sbf == 0 && f2_iriw == 0);
+    CHECK(lock2_sum == 1'000'000);
 
     if (run_relaxed_ctrl) {
         ElisionConfig relaxed_cfg{};
         relaxed_cfg.enable_tso = false;
-        const uint64_t ctrl_mp = run_mp(compiler, relaxed_cfg, iters);
+        const uint64_t ctrl_mp = run_mp(t1, relaxed_cfg, iters);
         std::printf("relaxed_control MP forbidden outcomes observed on Apple Silicon without TSO: %llu/%llu\n",
                     (unsigned long long)ctrl_mp, (unsigned long long)iters);
     }

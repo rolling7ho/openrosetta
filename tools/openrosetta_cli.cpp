@@ -24,8 +24,15 @@ int main(int argc, char** argv, char** envp) {
                 cfg.tier2_promote_threshold = 1u;
             } else if (arg == "--aot-cache" && i + 1 < argc) {
                 cfg.aot_cache_path = argv[++i];
-            } else if (arg == "--no-tso") {
+            } else if (arg == "--no-tso" || arg == "--tso-mode=off") {
                 cfg.enable_tso = false;
+                cfg.tso_mode = openrosetta::macos::TsoMode::Off;
+            } else if (arg == "--tso-mode=auto") {
+                cfg.enable_tso = true;
+                cfg.tso_mode = openrosetta::macos::TsoMode::Auto;
+            } else if (arg == "--tso-mode=strict") {
+                cfg.enable_tso = true;
+                cfg.tso_mode = openrosetta::macos::TsoMode::Strict;
             } else if (arg == "--stats") {
                 show_stats = true;
             } else {
@@ -38,7 +45,7 @@ int main(int argc, char** argv, char** envp) {
     if (target_idx < 0) {
         std::fprintf(
             stderr,
-            "Usage: %s [--tier0] [--tier1-only] [--tier2] [--aot-cache <path.oroa>] [--no-tso] [--stats] <x86_64_macho> [args...]\n",
+            "Usage: %s [--tier0] [--tier1-only] [--tier2] [--aot-cache <path.oroa>] [--tso-mode=strict|auto|off] [--no-tso] [--stats] <x86_64_macho> [args...]\n",
             argv[0]);
         return 64;
     }
@@ -62,7 +69,7 @@ int main(int argc, char** argv, char** envp) {
             stderr,
             "openrosetta stats: t1_blocks=%llu t2_blocks=%llu aot_loaded=%llu aot_build_us=%llu aot_load_us=%llu "
             "t1_entries=%llu t2_entries=%llu tier0_steps=%llu syscalls=%llu thunks=%llu elided_stack=%llu "
-            "elided_const=%llu dead_flags=%llu\n",
+            "elided_const=%llu dead_flags=%llu strict_tso=%d tso_promos=%llu\n",
             (unsigned long long)st.blocks_compiled,
             (unsigned long long)st.tier2_blocks_compiled,
             (unsigned long long)st.aot_units_loaded,
@@ -75,7 +82,9 @@ int main(int argc, char** argv, char** envp) {
             (unsigned long long)st.thunks,
             (unsigned long long)st.mem_ops_elided_stack,
             (unsigned long long)st.mem_ops_elided_const,
-            (unsigned long long)st.dead_flags_eliminated);
+            (unsigned long long)st.dead_flags_eliminated,
+            rt.effective_strict_tso() ? 1 : 0,
+            (unsigned long long)st.strict_tso_promotions);
     }
 
     return rc;

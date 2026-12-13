@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 
 namespace openrosetta::macos {
 
@@ -18,6 +19,8 @@ public:
     DarwinSyscallDispatcher(const DarwinSyscallDispatcher&) = delete;
     DarwinSyscallDispatcher& operator=(const DarwinSyscallDispatcher&) = delete;
 
+    void set_on_concurrency_callback(std::function<void()> cb) { on_concurrency_ = std::move(cb); }
+
     uint64_t host_commpage_addr() const { return reinterpret_cast<uint64_t>(commpage_); }
 
     // Dispatches raw x86_64 `syscall` (0F 05). Returns false if guest requested process exit
@@ -27,6 +30,7 @@ public:
 private:
     uint8_t* commpage_ = nullptr;
     size_t commpage_size_ = 4096;
+    std::function<void()> on_concurrency_;
 };
 
 // Installs / removes process-wide SIGSEGV handler rewriting register-indirect

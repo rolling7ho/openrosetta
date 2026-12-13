@@ -234,7 +234,22 @@ bool can_direct_indexed(const IRNode& node, const MemOperand& m, uint8_t size_by
     return m.scale == 1 || m.scale == size_bytes;
 }
 
-void emit_base_disp_load(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64Reg dst, A64Reg base_r, int64_t disp) {
+struct ColdUnalignedStub {
+    enum class Kind : uint8_t { Load, Store, PairLoad16 } kind = Kind::Load;
+    uint8_t size_bytes = 8;
+    A64Reg reg0 = A64Reg::X0;
+    A64Reg reg1 = A64Reg::X1;
+    A64Reg base_r = A64Reg::X0;
+    int64_t disp0 = 0;
+    int64_t disp1 = 0;
+    A64DmbOpt dmb_opt = A64DmbOpt::ISHLD;
+    bool seq_cst_after = false;
+    Label cold_lbl;
+    Label resume_lbl;
+};
+
+void emit_base_disp_load(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64Reg dst, A64Reg base_r,
+                         int64_t disp, std::vector<ColdUnalignedStub>* cold_stubs = nullptr) {
     if (is_elided_order(ord)) {
         if (disp >= 0 && (disp % size_bytes == 0) &&
             (static_cast<uint64_t>(disp) / size_bytes) < 4096ULL) {
@@ -251,22 +266,38 @@ void emit_base_disp_load(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64R
     const A64DmbOpt dmb_opt = (ord == MemOrder::SeqCst) ? A64DmbOpt::ISH : A64DmbOpt::ISHLD;
     if (disp % size_bytes == 0) {
         const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
-        for (uint8_t b = 0; b < align_bits; ++b) {
-            e.tbnz_rel(base_r, b, static_cast<int32_t>(align_bits - b) + 2);
+        e.and_imm_lowbits(true, A64Reg::X16, base_r, align_bits);
+        if (cold_stubs != nullptr) {
+            ColdUnalignedStub stub{};
+            stub.kind = ColdUnalignedStub::Kind::Load;
+            stub.size_bytes = size_bytes;
+            stub.reg0 = dst;
+            stub.base_r = base_r;
+            stub.disp0 = disp;
+            stub.dmb_opt = dmb_opt;
+            cold_stubs->push_back(std::move(stub));
+            auto& s = cold_stubs->back();
+            e.cbnz(true, A64Reg::X16, s.cold_lbl);
+            e.ldapur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+            e.bind(s.resume_lbl);
+        } else {
+            Label fallback, done;
+            e.cbnz(true, A64Reg::X16, fallback);
+            e.ldapur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+            e.b(done);
+            e.bind(fallback);
+            e.ldur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
+            e.dmb(dmb_opt);
+            e.bind(done);
         }
-        e.ldapur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
-        Label done;
-        e.b(done);
-        e.ldur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
-        e.dmb(dmb_opt);
-        e.bind(done);
     } else {
         e.ldur(size_bytes, dst, base_r, static_cast<int16_t>(disp));
         e.dmb(dmb_opt);
     }
 }
 
-void emit_base_disp_store(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64Reg src, A64Reg base_r, int64_t disp) {
+void emit_base_disp_store(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64Reg src, A64Reg base_r,
+                          int64_t disp, std::vector<ColdUnalignedStub>* cold_stubs = nullptr) {
     if (is_elided_order(ord)) {
         if (disp >= 0 && (disp % size_bytes == 0) &&
             (static_cast<uint64_t>(disp) / size_bytes) < 4096ULL) {
@@ -282,16 +313,31 @@ void emit_base_disp_store(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64
     }
     if (disp % size_bytes == 0) {
         const uint8_t align_bits = (size_bytes == 2) ? 1u : (size_bytes == 4 ? 2u : 3u);
-        for (uint8_t b = 0; b < align_bits; ++b) {
-            e.tbnz_rel(base_r, b, static_cast<int32_t>(align_bits - b) + 2);
+        e.and_imm_lowbits(true, A64Reg::X16, base_r, align_bits);
+        if (cold_stubs != nullptr) {
+            ColdUnalignedStub stub{};
+            stub.kind = ColdUnalignedStub::Kind::Store;
+            stub.size_bytes = size_bytes;
+            stub.reg0 = src;
+            stub.base_r = base_r;
+            stub.disp0 = disp;
+            stub.seq_cst_after = (ord == MemOrder::SeqCst);
+            cold_stubs->push_back(std::move(stub));
+            auto& s = cold_stubs->back();
+            e.cbnz(true, A64Reg::X16, s.cold_lbl);
+            e.stlur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+            e.bind(s.resume_lbl);
+        } else {
+            Label fallback, done;
+            e.cbnz(true, A64Reg::X16, fallback);
+            e.stlur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+            e.b(done);
+            e.bind(fallback);
+            e.dmb(A64DmbOpt::ISH);
+            e.stur(size_bytes, src, base_r, static_cast<int16_t>(disp));
+            if (ord == MemOrder::SeqCst) e.dmb(A64DmbOpt::ISH);
+            e.bind(done);
         }
-        e.stlur(size_bytes, src, base_r, static_cast<int16_t>(disp));
-        Label done;
-        e.b(done);
-        e.dmb(A64DmbOpt::ISH);
-        e.stur(size_bytes, src, base_r, static_cast<int16_t>(disp));
-        if (ord == MemOrder::SeqCst) e.dmb(A64DmbOpt::ISH);
-        e.bind(done);
     } else {
         e.dmb(A64DmbOpt::ISH);
         e.stur(size_bytes, src, base_r, static_cast<int16_t>(disp));
@@ -299,12 +345,14 @@ void emit_base_disp_store(Arm64Emitter& e, MemOrder ord, uint8_t size_bytes, A64
     }
 }
 
-void emit_mem_load(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg dst, A64Reg ea) {
-    emit_base_disp_load(e, order, size_bytes, dst, ea, 0);
+void emit_mem_load(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg dst, A64Reg ea,
+                   std::vector<ColdUnalignedStub>* cold_stubs = nullptr) {
+    emit_base_disp_load(e, order, size_bytes, dst, ea, 0, cold_stubs);
 }
 
-void emit_mem_store(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg src, A64Reg ea) {
-    emit_base_disp_store(e, order, size_bytes, src, ea, 0);
+void emit_mem_store(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg src, A64Reg ea,
+                    std::vector<ColdUnalignedStub>* cold_stubs = nullptr) {
+    emit_base_disp_store(e, order, size_bytes, src, ea, 0, cold_stubs);
 }
 
 void emit_effective_read_ea(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
@@ -328,10 +376,11 @@ void emit_effective_read_ea(Arm64Emitter& e, const RelocContext& rc, const IRNod
 
 void emit_fast_mem_load(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
                         const MemOperand& m, uint8_t size_bytes, A64Reg dst,
-                        A64Reg ea_save, bool& has_ea, EaCache& ea_cache) {
+                        A64Reg ea_save, bool& has_ea, EaCache& ea_cache,
+                        std::vector<ColdUnalignedStub>* cold_stubs = nullptr) {
     if (can_direct_disp(node, m, size_bytes, false)) {
         has_ea = false;
-        emit_base_disp_load(e, node.load_order, size_bytes, dst, gpr_reg(static_cast<uint8_t>(m.base)), m.disp);
+        emit_base_disp_load(e, node.load_order, size_bytes, dst, gpr_reg(static_cast<uint8_t>(m.base)), m.disp, cold_stubs);
         return;
     }
     if (can_direct_indexed(node, m, size_bytes, false)) {
@@ -349,19 +398,20 @@ void emit_fast_mem_load(Arm64Emitter& e, const RelocContext& rc, const IRNode& n
                           gpr_reg(static_cast<uint8_t>(m.index)), sh);
             ea_cache = EaCache{true, m.base, m.index, m.scale};
         }
-        emit_base_disp_load(e, node.load_order, size_bytes, dst, kEaCacheReg, m.disp);
+        emit_base_disp_load(e, node.load_order, size_bytes, dst, kEaCacheReg, m.disp, cold_stubs);
         return;
     }
     emit_effective_read_ea(e, rc, node, m, ea_save, kScratch4, kScratch5);
-    emit_mem_load(e, size_bytes, node.load_order, dst, ea_save);
+    emit_mem_load(e, size_bytes, node.load_order, dst, ea_save, cold_stubs);
     has_ea = true;
 }
 
 void emit_fast_mem_store(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
                          const MemOperand& m, uint8_t size_bytes, A64Reg src,
-                         A64Reg cached_ea, bool has_ea, EaCache& ea_cache) {
+                         A64Reg cached_ea, bool has_ea, EaCache& ea_cache,
+                         std::vector<ColdUnalignedStub>* cold_stubs = nullptr) {
     if (!has_ea && can_direct_disp(node, m, size_bytes, true)) {
-        emit_base_disp_store(e, node.store_order, size_bytes, src, gpr_reg(static_cast<uint8_t>(m.base)), m.disp);
+        emit_base_disp_store(e, node.store_order, size_bytes, src, gpr_reg(static_cast<uint8_t>(m.base)), m.disp, cold_stubs);
         return;
     }
     if (!has_ea && can_direct_indexed(node, m, size_bytes, true)) {
@@ -377,13 +427,13 @@ void emit_fast_mem_store(Arm64Emitter& e, const RelocContext& rc, const IRNode& 
                           gpr_reg(static_cast<uint8_t>(m.index)), sh);
             ea_cache = EaCache{true, m.base, m.index, m.scale};
         }
-        emit_base_disp_store(e, node.store_order, size_bytes, src, kEaCacheReg, m.disp);
+        emit_base_disp_store(e, node.store_order, size_bytes, src, kEaCacheReg, m.disp, cold_stubs);
         return;
     }
     if (!has_ea) {
         emit_compute_ea(e, rc, node.inst, m, cached_ea, kScratch4);
     }
-    emit_mem_store(e, size_bytes, node.store_order, src, cached_ea);
+    emit_mem_store(e, size_bytes, node.store_order, src, cached_ea, cold_stubs);
 }
 
 void emit_load_xmm_mem(Arm64Emitter& e, const RelocContext& rc, const IRNode& node,
@@ -478,7 +528,13 @@ void emit_store_ymm_mem(Arm64Emitter& e, const RelocContext& rc, const IRNode& n
     e.str_q_uoff(vt_hi, kScratch0, 16);
 }
 
-void emit_zero_ymm_hi(Arm64Emitter& e, uint8_t reg_idx) {
+void emit_zero_ymm_hi(Arm64Emitter& e, uint8_t reg_idx, const int8_t* ymm_hi_reg) {
+    const int8_t hi = ymm_hi_reg[reg_idx & 15u];
+    if (hi >= 0) {
+        const uint8_t hv = static_cast<uint8_t>(hi);
+        e.eor_16b(hv, hv, hv);
+        return;
+    }
     e.eor_16b(kVecScratch3, kVecScratch3, kVecScratch3);
     e.str_q_uoff(kVecScratch3, kCpu, static_cast<uint32_t>(kOffsetYmm + (reg_idx & 15u) * 32u + 16u));
 }
@@ -758,6 +814,19 @@ uint16_t collect_xmm_mask(const IRBlock& block) {
     return mask;
 }
 
+uint16_t collect_ymm256_mask(const IRBlock& block) {
+    uint16_t mask = 0;
+    for (const auto& n : block.nodes) {
+        if (n.inst.op_size != 32u) continue;
+        for (uint8_t i = 0; i < n.inst.op_count; ++i) {
+            if (n.inst.ops[i].kind == OperandKind::Xmm) {
+                mask |= static_cast<uint16_t>(1u << (n.inst.ops[i].reg & 15u));
+            }
+        }
+    }
+    return mask;
+}
+
 }  // namespace
 
 bool Tier2Compiler::compile_region_relocatable(
@@ -870,6 +939,15 @@ bool Tier2Compiler::compile_region_relocatable(
     }
 
     const uint16_t xmm_mask = collect_xmm_mask(block);
+    const uint16_t ymm256_mask = collect_ymm256_mask(block);
+    int8_t ymm_hi_reg[16]{};
+    for (int8_t& hr : ymm_hi_reg) hr = -1;
+    uint8_t next_hi_vreg = 20u;
+    for (uint8_t r = 0; r < 16u && next_hi_vreg <= 31u; ++r) {
+        if ((ymm256_mask >> r) & 1u) {
+            ymm_hi_reg[r] = static_cast<int8_t>(next_hi_vreg++);
+        }
+    }
 
     out_artifact = Tier2CodeArtifact{};
     out_artifact.guest_offset = (image_end > image_base && entry_rip >= image_base) ? (entry_rip - image_base) : entry_rip;
@@ -878,6 +956,7 @@ bool Tier2Compiler::compile_region_relocatable(
     RelocContext rc{image_base, image_end, &out_artifact.relocs};
     Arm64Emitter e;
     std::vector<Label> inst_labels(block.nodes.size());
+    std::vector<ColdUnalignedStub> cold_stubs;
     Label epilogue;
 
     // Region Prologue: load all 16 guest GPRs into pinned ARM64 registers (x18 permanently banned)
@@ -889,6 +968,12 @@ bool Tier2Compiler::compile_region_relocatable(
             if ((xmm_mask >> x) & 1u) {
                 e.ldr_q_uoff(x, kCpu, static_cast<uint32_t>(kOffsetYmm + x * 32u));
             }
+        }
+    }
+    for (uint8_t x = 0; x < 16; ++x) {
+        if (ymm_hi_reg[x] >= 0) {
+            e.ldr_q_uoff(static_cast<uint8_t>(ymm_hi_reg[x]), kCpu,
+                         static_cast<uint32_t>(kOffsetYmm + x * 32u + 16u));
         }
     }
 
@@ -1056,7 +1141,7 @@ bool Tier2Compiler::compile_region_relocatable(
                 emit_read_gpr_val(e, dst, op.reg, op.width_bytes, op.high_byte);
                 return dst;
             }
-            emit_fast_mem_load(e, rc, node, op.mem, op.width_bytes, dst, ea_save, has_ea, ea_cache);
+            emit_fast_mem_load(e, rc, node, op.mem, op.width_bytes, dst, ea_save, has_ea, ea_cache, &cold_stubs);
             return dst;
         };
 
@@ -1064,7 +1149,7 @@ bool Tier2Compiler::compile_region_relocatable(
             if (op.kind == OperandKind::Reg) {
                 emit_write_gpr_val(e, src, op.reg, op.width_bytes, op.high_byte);
             } else if (op.kind == OperandKind::Mem) {
-                emit_fast_mem_store(e, rc, node, op.mem, op.width_bytes, src, cached_ea, has_ea, ea_cache);
+                emit_fast_mem_store(e, rc, node, op.mem, op.width_bytes, src, cached_ea, has_ea, ea_cache, &cold_stubs);
             }
         };
 
@@ -1211,7 +1296,7 @@ bool Tier2Compiler::compile_region_relocatable(
                     e.mov_reg(w == 8, rd, gpr_reg(inst.ops[1].reg));
                 } else if (inst.ops[1].kind == OperandKind::Mem) {
                     bool dummy = false;
-                    emit_fast_mem_load(e, rc, node, inst.ops[1].mem, w, rd, kScratch2, dummy, ea_cache);
+                    emit_fast_mem_load(e, rc, node, inst.ops[1].mem, w, rd, kScratch2, dummy, ea_cache, &cold_stubs);
                 } else {
                     bool dummy = false;
                     A64Reg src = load_op_to(inst.ops[1], kScratch0, kScratch2, dummy);
@@ -1296,7 +1381,7 @@ bool Tier2Compiler::compile_region_relocatable(
                 src = kScratch0;
             }
             e.sub_imm(true, rsp_r, rsp_r, w);
-            emit_mem_store(e, w, node.store_order, src, rsp_r);
+            emit_mem_store(e, w, node.store_order, src, rsp_r, &cold_stubs);
             break;
         }
 
@@ -1304,10 +1389,10 @@ bool Tier2Compiler::compile_region_relocatable(
             const A64Reg rsp_r = gpr_reg(static_cast<uint8_t>(X86Reg::RSP));
             if (inst.ops[0].kind == OperandKind::Reg && w == 8 &&
                 inst.ops[0].reg != static_cast<uint8_t>(X86Reg::RSP)) {
-                emit_mem_load(e, 8, node.load_order, gpr_reg(inst.ops[0].reg), rsp_r);
+                emit_mem_load(e, 8, node.load_order, gpr_reg(inst.ops[0].reg), rsp_r, &cold_stubs);
                 e.add_imm(true, rsp_r, rsp_r, 8);
             } else {
-                emit_mem_load(e, w, node.load_order, kScratch0, rsp_r);
+                emit_mem_load(e, w, node.load_order, kScratch0, rsp_r, &cold_stubs);
                 e.add_imm(true, rsp_r, rsp_r, w);
                 store_op_from(inst.ops[0], kScratch0, kScratch2, false);
             }
@@ -2419,7 +2504,7 @@ bool Tier2Compiler::compile_region_relocatable(
             if (inst.ops[0].kind == OperandKind::Imm) {
                 rc.emit_mov_guest_addr(e, kScratch1, next_rip);
                 e.sub_imm(true, rsp_r, rsp_r, 8);
-                emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r);
+                emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r, &cold_stubs);
                 const uint64_t tgt = next_rip + static_cast<uint64_t>(inst.ops[0].imm);
                 auto it = addr_to_idx.find(tgt);
                 if (it != addr_to_idx.end()) {
@@ -2434,7 +2519,7 @@ bool Tier2Compiler::compile_region_relocatable(
                 if (tgt_r != kScratch0) e.mov_reg(true, kScratch0, tgt_r);
                 rc.emit_mov_guest_addr(e, kScratch1, next_rip);
                 e.sub_imm(true, rsp_r, rsp_r, 8);
-                emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r);
+                emit_mem_store(e, 8, node.store_order, kScratch1, rsp_r, &cold_stubs);
                 e.movz(false, kScratch1, static_cast<uint16_t>(ExitReason::None));
                 e.b(epilogue);
             }
@@ -2443,7 +2528,7 @@ bool Tier2Compiler::compile_region_relocatable(
 
         case InstOp::Ret: {
             const A64Reg rsp_r = gpr_reg(static_cast<uint8_t>(X86Reg::RSP));
-            emit_mem_load(e, 8, node.load_order, kScratch0, rsp_r);
+            emit_mem_load(e, 8, node.load_order, kScratch0, rsp_r, &cold_stubs);
             const uint64_t extra = (inst.op_count == 1) ? static_cast<uint64_t>(inst.ops[0].imm) : 0ULL;
             emit_add_signed_imm(e, true, rsp_r, rsp_r, static_cast<int64_t>(8u + extra), kScratch4);
             for (uint64_t ret_rip : call_return_rips) {
@@ -2463,7 +2548,7 @@ bool Tier2Compiler::compile_region_relocatable(
             const A64Reg rbp_r = gpr_reg(static_cast<uint8_t>(X86Reg::RBP));
             const A64Reg rsp_r = gpr_reg(static_cast<uint8_t>(X86Reg::RSP));
             e.mov_reg(true, rsp_r, rbp_r);
-            emit_mem_load(e, 8, node.load_order, rbp_r, rsp_r);
+            emit_mem_load(e, 8, node.load_order, rbp_r, rsp_r, &cold_stubs);
             e.add_imm(true, rsp_r, rsp_r, 8);
             break;
         }
@@ -2484,11 +2569,16 @@ bool Tier2Compiler::compile_region_relocatable(
             break;
         }
 
-        // --- Native 128/256-bit AVX / AVX2 / FMA3 (pinned low 128b + Q-reg high 128b) ---
+        // --- Native 128/256-bit AVX / AVX2 / FMA3 (pinned low 128b + dynamic v20..v31 high 128b) ---
         case InstOp::Vzeroupper: {
             e.eor_16b(kVecScratch0, kVecScratch0, kVecScratch0);
             for (uint32_t r = 0; r < 16u; ++r) {
-                e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + r * 32u + 16u));
+                if (ymm_hi_reg[r] >= 0) {
+                    const uint8_t hv = static_cast<uint8_t>(ymm_hi_reg[r]);
+                    e.eor_16b(hv, hv, hv);
+                } else {
+                    e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + r * 32u + 16u));
+                }
             }
             break;
         }
@@ -2506,21 +2596,34 @@ bool Tier2Compiler::compile_region_relocatable(
                 if (vd != vm) e.orr_16b(vd, vm, vm);
                 if (is256) {
                     if (vd != vm) {
-                        e.ldr_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
-                        e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                        uint8_t src_hi = kVecScratch0;
+                        if (ymm_hi_reg[vm] >= 0) src_hi = static_cast<uint8_t>(ymm_hi_reg[vm]);
+                        else e.ldr_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
+                        if (ymm_hi_reg[vd] >= 0) e.orr_16b(static_cast<uint8_t>(ymm_hi_reg[vd]), src_hi, src_hi);
+                        else e.str_q_uoff(src_hi, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
                     }
                 } else {
-                    emit_zero_ymm_hi(e, vd);
+                    emit_zero_ymm_hi(e, vd, ymm_hi_reg);
                 }
             } else if (inst.ops[0].kind == OperandKind::Xmm && inst.ops[1].kind == OperandKind::Mem) {
                 const uint8_t vd = inst.ops[0].reg & 15u;
-                emit_load_ymm_mem(e, rc, node, inst.ops[1].mem, is256, vd, kVecScratch0);
-                if (is256) e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
-                else emit_zero_ymm_hi(e, vd);
+                const uint8_t dst_hi = (is256 && ymm_hi_reg[vd] >= 0) ? static_cast<uint8_t>(ymm_hi_reg[vd]) : kVecScratch0;
+                emit_load_ymm_mem(e, rc, node, inst.ops[1].mem, is256, vd, dst_hi);
+                if (is256) {
+                    if (ymm_hi_reg[vd] < 0) {
+                        e.str_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                    }
+                } else {
+                    emit_zero_ymm_hi(e, vd, ymm_hi_reg);
+                }
             } else if (inst.ops[0].kind == OperandKind::Mem && inst.ops[1].kind == OperandKind::Xmm) {
                 const uint8_t vm = inst.ops[1].reg & 15u;
-                if (is256) e.ldr_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
-                emit_store_ymm_mem(e, rc, node, inst.ops[0].mem, is256, vm, kVecScratch0);
+                uint8_t src_hi = kVecScratch0;
+                if (is256) {
+                    if (ymm_hi_reg[vm] >= 0) src_hi = static_cast<uint8_t>(ymm_hi_reg[vm]);
+                    else e.ldr_q_uoff(kVecScratch0, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
+                }
+                emit_store_ymm_mem(e, rc, node, inst.ops[0].mem, is256, vm, src_hi);
             } else {
                 emit_exit_jump(e, rc, inst.address, ExitReason::Unimplemented, epilogue);
             }
@@ -2543,20 +2646,28 @@ bool Tier2Compiler::compile_region_relocatable(
             const uint8_t vd = inst.ops[0].reg & 15u;
             const uint8_t v1 = inst.ops[1].reg & 15u;
             uint8_t v2_lo = kVecScratch0;
+            uint8_t v2_hi = kVecScratch1;
             if (inst.ops[2].kind == OperandKind::Xmm) {
                 v2_lo = inst.ops[2].reg & 15u;
                 if (is256) {
-                    e.ldr_q_uoff(kVecScratch1, kCpu, static_cast<uint32_t>(kOffsetYmm + v2_lo * 32u + 16u));
+                    if (ymm_hi_reg[v2_lo] >= 0) v2_hi = static_cast<uint8_t>(ymm_hi_reg[v2_lo]);
+                    else e.ldr_q_uoff(kVecScratch1, kCpu, static_cast<uint32_t>(kOffsetYmm + v2_lo * 32u + 16u));
                 }
             } else {
                 emit_load_ymm_mem(e, rc, node, inst.ops[2].mem, is256, kVecScratch0, kVecScratch1);
             }
             if (is256) {
-                e.ldr_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + v1 * 32u + 16u));
-                emit_neon_vex_alu(e, inst.op, kVecScratch2, kVecScratch2, kVecScratch1);
-                e.str_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                uint8_t v1_hi = kVecScratch2;
+                if (ymm_hi_reg[v1] >= 0) v1_hi = static_cast<uint8_t>(ymm_hi_reg[v1]);
+                else e.ldr_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + v1 * 32u + 16u));
+                if (ymm_hi_reg[vd] >= 0) {
+                    emit_neon_vex_alu(e, inst.op, static_cast<uint8_t>(ymm_hi_reg[vd]), v1_hi, v2_hi);
+                } else {
+                    emit_neon_vex_alu(e, inst.op, kVecScratch2, v1_hi, v2_hi);
+                    e.str_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                }
             } else {
-                emit_zero_ymm_hi(e, vd);
+                emit_zero_ymm_hi(e, vd, ymm_hi_reg);
             }
             emit_neon_vex_alu(e, inst.op, vd, v1, v2_lo);
             break;
@@ -2576,56 +2687,75 @@ bool Tier2Compiler::compile_region_relocatable(
             const uint8_t vd = inst.ops[0].reg & 15u;
             const uint8_t v1 = inst.ops[1].reg & 15u;
             uint8_t v2_lo = kVecScratch0;
+            uint8_t v2_hi = kVecScratch1;
             if (inst.ops[2].kind == OperandKind::Xmm) {
                 v2_lo = inst.ops[2].reg & 15u;
                 if (is256) {
-                    e.ldr_q_uoff(kVecScratch1, kCpu, static_cast<uint32_t>(kOffsetYmm + v2_lo * 32u + 16u));
+                    if (ymm_hi_reg[v2_lo] >= 0) v2_hi = static_cast<uint8_t>(ymm_hi_reg[v2_lo]);
+                    else e.ldr_q_uoff(kVecScratch1, kCpu, static_cast<uint32_t>(kOffsetYmm + v2_lo * 32u + 16u));
                 }
             } else {
                 emit_load_ymm_mem(e, rc, node, inst.ops[2].mem, is256, kVecScratch0, kVecScratch1);
             }
 
             if (is256) {
-                const uint32_t d_hi = static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u);
-                const uint32_t s1_hi = static_cast<uint32_t>(kOffsetYmm + v1 * 32u + 16u);
-                if (is_132) {
-                    e.ldr_q_uoff(kVecScratch2, kCpu, d_hi);
-                    e.ldr_q_uoff(kVecScratch3, kCpu, s1_hi);
-                    if (is_pd) e.fmla_2d(kVecScratch3, kVecScratch2, kVecScratch1);
-                    else e.fmla_4s(kVecScratch3, kVecScratch2, kVecScratch1);
-                    e.str_q_uoff(kVecScratch3, kCpu, d_hi);
-                } else if (is_213) {
-                    e.ldr_q_uoff(kVecScratch2, kCpu, s1_hi);
-                    e.ldr_q_uoff(kVecScratch3, kCpu, d_hi);
-                    if (is_pd) e.fmla_2d(kVecScratch1, kVecScratch2, kVecScratch3);
-                    else e.fmla_4s(kVecScratch1, kVecScratch2, kVecScratch3);
-                    e.str_q_uoff(kVecScratch1, kCpu, d_hi);
+                uint8_t vd_hi = kVecScratch3;
+                if (ymm_hi_reg[vd] >= 0) vd_hi = static_cast<uint8_t>(ymm_hi_reg[vd]);
+                else e.ldr_q_uoff(kVecScratch3, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+
+                uint8_t v1_hi = vd_hi;
+                if (v1 != vd) {
+                    if (ymm_hi_reg[v1] >= 0) v1_hi = static_cast<uint8_t>(ymm_hi_reg[v1]);
+                    else {
+                        e.ldr_q_uoff(kVecScratch2, kCpu, static_cast<uint32_t>(kOffsetYmm + v1 * 32u + 16u));
+                        v1_hi = kVecScratch2;
+                    }
+                }
+
+                // In-place FMLA when accumulating into a pinned non-aliased YMM upper lane
+                if (ymm_hi_reg[vd] >= 0 && !is_132 && !is_213 && vd_hi != v1_hi && vd_hi != v2_hi) {
+                    if (is_pd) e.fmla_2d(vd_hi, v1_hi, v2_hi);
+                    else e.fmla_4s(vd_hi, v1_hi, v2_hi);
                 } else {
-                    e.ldr_q_uoff(kVecScratch2, kCpu, s1_hi);
-                    e.ldr_q_uoff(kVecScratch3, kCpu, d_hi);
-                    if (is_pd) e.fmla_2d(kVecScratch3, kVecScratch2, kVecScratch1);
-                    else e.fmla_4s(kVecScratch3, kVecScratch2, kVecScratch1);
-                    e.str_q_uoff(kVecScratch3, kCpu, d_hi);
+                    const uint8_t acc_src = is_132 ? v1_hi : (is_213 ? v2_hi : vd_hi);
+                    const uint8_t mul_a = is_132 ? vd_hi : v1_hi;
+                    const uint8_t mul_b = is_213 ? vd_hi : v2_hi;
+                    const uint8_t tmp_acc = (mul_a == kVecScratch3 || mul_b == kVecScratch3) ? kVecScratch2 : kVecScratch3;
+                    if (tmp_acc != acc_src) e.orr_16b(tmp_acc, acc_src, acc_src);
+                    if (is_pd) e.fmla_2d(tmp_acc, mul_a, mul_b);
+                    else e.fmla_4s(tmp_acc, mul_a, mul_b);
+                    if (ymm_hi_reg[vd] >= 0) {
+                        if (static_cast<uint8_t>(ymm_hi_reg[vd]) != tmp_acc) {
+                            e.orr_16b(static_cast<uint8_t>(ymm_hi_reg[vd]), tmp_acc, tmp_acc);
+                        }
+                    } else {
+                        e.str_q_uoff(tmp_acc, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u + 16u));
+                    }
                 }
             } else {
-                emit_zero_ymm_hi(e, vd);
+                emit_zero_ymm_hi(e, vd, ymm_hi_reg);
             }
 
-            // Low 128-bit lane in live v0..v15 (copy accumulator to kVecScratch2 to avoid alias hazards)
-            if (is_132) {
-                e.orr_16b(kVecScratch2, v1, v1);
-                if (is_pd) e.fmla_2d(kVecScratch2, vd, v2_lo);
-                else e.fmla_4s(kVecScratch2, vd, v2_lo);
-            } else if (is_213) {
-                e.orr_16b(kVecScratch2, v2_lo, v2_lo);
-                if (is_pd) e.fmla_2d(kVecScratch2, v1, vd);
-                else e.fmla_4s(kVecScratch2, v1, vd);
+            // Low 128-bit lane in live v0..v15 (in-place on non-aliased 231, scratch otherwise)
+            if (!is_132 && !is_213 && vd != v1 && vd != v2_lo) {
+                if (is_pd) e.fmla_2d(vd, v1, v2_lo);
+                else e.fmla_4s(vd, v1, v2_lo);
             } else {
-                e.orr_16b(kVecScratch2, vd, vd);
-                if (is_pd) e.fmla_2d(kVecScratch2, v1, v2_lo);
-                else e.fmla_4s(kVecScratch2, v1, v2_lo);
+                if (is_132) {
+                    e.orr_16b(kVecScratch2, v1, v1);
+                    if (is_pd) e.fmla_2d(kVecScratch2, vd, v2_lo);
+                    else e.fmla_4s(kVecScratch2, vd, v2_lo);
+                } else if (is_213) {
+                    e.orr_16b(kVecScratch2, v2_lo, v2_lo);
+                    if (is_pd) e.fmla_2d(kVecScratch2, v1, vd);
+                    else e.fmla_4s(kVecScratch2, v1, vd);
+                } else {
+                    e.orr_16b(kVecScratch2, vd, vd);
+                    if (is_pd) e.fmla_2d(kVecScratch2, v1, v2_lo);
+                    else e.fmla_4s(kVecScratch2, v1, v2_lo);
+                }
+                e.orr_16b(vd, kVecScratch2, kVecScratch2);
             }
-            e.orr_16b(vd, kVecScratch2, kVecScratch2);
             break;
         }
 
@@ -2639,7 +2769,7 @@ bool Tier2Compiler::compile_region_relocatable(
     // Fallthrough beyond region
     emit_exit_jump(e, rc, cursor, ExitReason::Returned, epilogue);
 
-    // Shared Region Epilogue: flush pinned GPRs (and used XMMs) back to CPUState*, write RIP & ExitReason, return
+    // Shared Region Epilogue: flush pinned GPRs (and used XMMs/YMMs) back to CPUState*, write RIP & ExitReason, return
     e.bind(epilogue);
     for (uint8_t r = 0; r < 16; r += 2) {
         e.stp_x(gpr_reg(r), gpr_reg(r + 1), kCpu, static_cast<int32_t>(kOffsetGpr + r * 8u));
@@ -2651,9 +2781,34 @@ bool Tier2Compiler::compile_region_relocatable(
             }
         }
     }
+    for (uint8_t x = 0; x < 16; ++x) {
+        if (ymm_hi_reg[x] >= 0) {
+            e.str_q_uoff(static_cast<uint8_t>(ymm_hi_reg[x]), kCpu,
+                         static_cast<uint32_t>(kOffsetYmm + x * 32u + 16u));
+        }
+    }
     e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
     e.str_uoff(4, kScratch1, kCpu, static_cast<uint32_t>(kOffsetExitReason));
     e.ret();
+
+    // Out-of-line cold stubs for unaligned 16B-crossing FEAT_LRCPC2 / PairLoad16 accesses
+    for (auto& s : cold_stubs) {
+        e.bind(s.cold_lbl);
+        if (s.kind == ColdUnalignedStub::Kind::Load) {
+            e.ldur(s.size_bytes, s.reg0, s.base_r, static_cast<int16_t>(s.disp0));
+            e.dmb(s.dmb_opt);
+        } else if (s.kind == ColdUnalignedStub::Kind::Store) {
+            e.dmb(A64DmbOpt::ISH);
+            e.stur(s.size_bytes, s.reg0, s.base_r, static_cast<int16_t>(s.disp0));
+            if (s.seq_cst_after) e.dmb(A64DmbOpt::ISH);
+        } else {
+            e.ldur(8, s.reg0, s.base_r, static_cast<int16_t>(s.disp0));
+            e.dmb(A64DmbOpt::ISHLD);
+            e.ldur(8, s.reg1, s.base_r, static_cast<int16_t>(s.disp1));
+            e.dmb(A64DmbOpt::ISHLD);
+        }
+        e.b(s.resume_lbl);
+    }
 
     e.finalize_fixups();
 

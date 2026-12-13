@@ -551,6 +551,98 @@ void test_oroa_relocation_shifted_base() {
                 (unsigned long long)st.gpr[static_cast<uint8_t>(X86Reg::RAX)]);
 }
 
+void test_phase2a_ymm_pinning_and_cold_stubs() {
+    JitArena arena(1024u * 1024u);
+    Tier2Compiler comp(arena);
+    DirectHostMemoryView mem;
+    ElisionConfig ecfg{};
+    ecfg.enable_tso = true;
+
+    // 1. Exercise 14 distinct 256-bit YMM registers (v20..v31 pinned for 12 + spill fallback for 2):
+    // For i in 0..13: vaddps ymm(i), ymm(i), ymm0; then vfmadd231ps ymm13, ymm1, ymm2; vaddps xmm0, xmm0, xmm0 (128b zeroes hi of YMM0); ret
+    std::vector<uint8_t> code;
+    auto push4 = [&](uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+        code.push_back(b0); code.push_back(b1); code.push_back(b2); code.push_back(b3);
+    };
+    for (uint8_t r = 0; r < 14; ++r) {
+        // VEX 3-byte 256-bit VADDPS ymm(r), ymm(r), ymm0: C4 R`1` 7C-5*(r)? Wait: RXB inverted!
+        // b0=C4, b1=(!bit3(r)<<7)|0x61 (X=1,B=1,map=1), b2=0x7C ^ (r<<3) (W=0,vvvv=~r,L=1,pp=0), op=58, modrm=0xC0|(r&7)<<3|0
+        const uint8_t rx = static_cast<uint8_t>(((r & 8u) ? 0x01u : 0x81u) | 0x60u);
+        const uint8_t vvvv = static_cast<uint8_t>((~r) & 0x0Fu);
+        push4(0xC4, rx, static_cast<uint8_t>((vvvv << 3) | 0x04u), 0x58);
+        code.push_back(static_cast<uint8_t>(0xC0u | ((r & 7u) << 3)));
+    }
+    // VFMADD231PS ymm13, ymm1, ymm2: C4 62 75 B8 EA
+    // R=0 (reg=13), X=1, B=1 -> 0x62; W=0, vvvv=~1=0xE -> 0x70|0x05=0x75; op=B8; modrm=C0|(5<<3)|2=0xEA
+    push4(0xC4, 0x62, 0x75, 0xB8);
+    code.push_back(0xEA);
+    // 128-bit VADDPS xmm3, xmm3, xmm1 (zeroes upper 128b of YMM3 in pinned v23): C5 E0 58 D9
+    push4(0xC5, 0xE0, 0x58, 0xD9);
+    code.push_back(0xC3);
+
+    CompiledUnit u_ymm{};
+    CHECK(comp.compile_region(reinterpret_cast<uint64_t>(code.data()), mem, ecfg, u_ymm, 64));
+
+    CPUState s0{}, s2{};
+    alignas(16) uint8_t stk0[256]{}, stk2[256]{};
+    const uint64_t stop = 0xDEAD000011223344ULL;
+    std::memcpy(stk0 + 128, &stop, 8);
+    std::memcpy(stk2 + 128, &stop, 8);
+    s0.gpr[4] = reinterpret_cast<uint64_t>(stk0 + 128);
+    s2.gpr[4] = reinterpret_cast<uint64_t>(stk2 + 128);
+    s0.rip = s2.rip = reinterpret_cast<uint64_t>(code.data());
+    for (int r = 0; r < 14; ++r) {
+        for (int lane = 0; lane < 8; ++lane) {
+            float v = static_cast<float>(r + 1) + 0.125f * static_cast<float>(lane);
+            std::memcpy(&s0.ymm[r][lane * 4], &v, 4);
+            std::memcpy(&s2.ymm[r][lane * 4], &v, 4);
+        }
+    }
+    for (int step = 0; step < 32 && s0.rip != stop; ++step) {
+        if (Tier0Interpreter::step(s0, mem) == ExitReason::Returned && s0.rip == stop) break;
+    }
+    Tier2Compiler::execute(s2, u_ymm);
+    CHECK(s2.rip == stop);
+    for (int r = 0; r < 14; ++r) {
+        CHECK(std::memcmp(s0.ymm[r], s2.ymm[r], 32) == 0);
+    }
+
+    // 2. Verify ColdUnalignedStub on aligned (+0,+8) AND unaligned (+1,+3,+5,+7) heap loads/stores under strict TSO
+    static constexpr uint8_t kUnalignedProg[] = {
+        0x48, 0x8B, 0x07,              // mov rax, [rdi]
+        0x48, 0x03, 0x47, 0x08,        // add rax, [rdi+8]
+        0x48, 0x89, 0x46, 0x00,        // mov [rsi], rax
+        0x8B, 0x57, 0x0C,              // mov edx, [rdi+12]
+        0x89, 0x56, 0x08,              // mov [rsi+8], edx
+        0xC3,
+    };
+    CompiledUnit u_mem{};
+    CHECK(comp.compile_region(reinterpret_cast<uint64_t>(kUnalignedProg), mem, ecfg, u_mem, 32));
+    alignas(16) uint8_t src_buf[64]{}, dst0[64]{}, dst2[64]{};
+    for (size_t i = 0; i < sizeof(src_buf); ++i) src_buf[i] = static_cast<uint8_t>(i * 19u + 5u);
+    for (size_t off : {size_t{0}, size_t{1}, size_t{3}, size_t{5}, size_t{7}, size_t{8}}) {
+        std::memset(dst0, 0, sizeof(dst0));
+        std::memset(dst2, 0, sizeof(dst2));
+        CPUState a0{}, a2{};
+        std::memcpy(stk0 + 128, &stop, 8);
+        std::memcpy(stk2 + 128, &stop, 8);
+        a0.gpr[4] = reinterpret_cast<uint64_t>(stk0 + 128);
+        a2.gpr[4] = reinterpret_cast<uint64_t>(stk2 + 128);
+        a0.gpr[7] = a2.gpr[7] = reinterpret_cast<uint64_t>(src_buf + off);
+        a0.gpr[6] = reinterpret_cast<uint64_t>(dst0 + off);
+        a2.gpr[6] = reinterpret_cast<uint64_t>(dst2 + off);
+        a0.rip = a2.rip = reinterpret_cast<uint64_t>(kUnalignedProg);
+        for (int s = 0; s < 16 && a0.rip != stop; ++s) {
+            if (Tier0Interpreter::step(a0, mem) == ExitReason::Returned && a0.rip == stop) break;
+        }
+        Tier2Compiler::execute(a2, u_mem);
+        CHECK(a2.gpr[0] == a0.gpr[0]);
+        CHECK(a2.gpr[2] == a0.gpr[2]);
+        CHECK(std::memcmp(dst0, dst2, sizeof(dst0)) == 0);
+    }
+    std::printf("test_tier2_aot Phase 2A YMM v20..v31 + ColdUnalignedStub: PASS\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -566,5 +658,6 @@ int main(int argc, char** argv) {
     test_12k_tier0_vs_tier2();
     test_tso_litmus_tier2(1000000ULL);
     test_oroa_relocation_shifted_base();
+    test_phase2a_ymm_pinning_and_cold_stubs();
     return 0;
 }

@@ -218,8 +218,13 @@ bool DarwinSyscallDispatcher::dispatch(core::CPUState& state) {
             return true;
         }
         case SYS_mmap: {
+            const int prot = static_cast<int>(a2);
+            const int flags = static_cast<int>(a3);
+            if ((flags & MAP_SHARED) != 0 && (prot & PROT_WRITE) != 0 && on_concurrency_) {
+                on_concurrency_();
+            }
             void* p = mmap(reinterpret_cast<void*>(a0), static_cast<size_t>(a1),
-                           static_cast<int>(a2), static_cast<int>(a3),
+                           prot, flags,
                            static_cast<int>(a4), static_cast<off_t>(a5));
             if (p == MAP_FAILED) set_bsd_result(state, -1, errno);
             else set_bsd_result(state, reinterpret_cast<int64_t>(p), 0);
@@ -262,6 +267,11 @@ bool DarwinSyscallDispatcher::dispatch(core::CPUState& state) {
             uint64_t tid = 0;
             pthread_threadid_np(nullptr, &tid);
             set_bsd_result(state, static_cast<int64_t>(tid), 0);
+            return true;
+        }
+        case 360: {  // SYS_bsdthread_create
+            if (on_concurrency_) on_concurrency_();
+            set_bsd_result(state, -1, ENOSYS);
             return true;
         }
         default:
