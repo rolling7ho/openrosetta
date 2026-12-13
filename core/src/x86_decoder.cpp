@@ -92,6 +92,7 @@ private:
 };
 
 struct PrefixState {
+    bool is_32bit = false;
     bool has_lock = false;
     bool has_f2 = false;
     bool has_f3 = false;
@@ -126,6 +127,22 @@ Operand make_xmm(uint8_t raw_idx, uint8_t width_bytes, bool rex_ext) {
     return op;
 }
 
+Operand make_mm(uint8_t raw_idx, uint8_t width_bytes = 8) {
+    Operand op{};
+    op.kind = OperandKind::Mm;
+    op.width_bytes = width_bytes;
+    op.reg = static_cast<uint8_t>(raw_idx & 7u);
+    return op;
+}
+
+Operand make_st(uint8_t idx) {
+    Operand op{};
+    op.kind = OperandKind::St;
+    op.width_bytes = 8;
+    op.reg = static_cast<uint8_t>(idx & 7u);
+    return op;
+}
+
 Operand make_imm(int64_t val, uint8_t width_bytes) {
     Operand op{};
     op.kind = OperandKind::Imm;
@@ -134,22 +151,30 @@ Operand make_imm(int64_t val, uint8_t width_bytes) {
     return op;
 }
 
-bool decode_modrm_rm(
+enum class RmRegKind : uint8_t {
+    Gpr = 0,
+    Xmm = 1,
+    Mm = 2,
+};
+
+bool decode_modrm_rm_kind(
     ByteReader& br, const PrefixState& pfx, uint8_t modrm, uint8_t width_bytes,
-    bool is_xmm, Operand& out_rm) {
+    RmRegKind reg_kind, Operand& out_rm) {
     const uint8_t mod = (modrm >> 6) & 3u;
     const uint8_t rm = modrm & 7u;
 
     if (mod == 3u) {
-        out_rm = is_xmm ? make_xmm(rm, width_bytes, pfx.rex_b)
-                        : make_gpr(rm, width_bytes, pfx.rex_b, pfx.has_rex);
+        if (reg_kind == RmRegKind::Xmm) out_rm = make_xmm(rm, width_bytes, pfx.rex_b);
+        else if (reg_kind == RmRegKind::Mm) out_rm = make_mm(rm, width_bytes);
+        else out_rm = make_gpr(rm, width_bytes, pfx.rex_b, pfx.has_rex);
         return true;
     }
 
     out_rm = Operand{};
     out_rm.kind = OperandKind::Mem;
     out_rm.width_bytes = width_bytes;
-    out_rm.mem.addr_size = pfx.has_67 ? 4 : 8;
+    out_rm.mem.addr_size = pfx.is_32bit ? (pfx.has_67 ? 2 : 4) : (pfx.has_67 ? 4 : 8);
+    if (out_rm.mem.addr_size == 2) return false;
     out_rm.mem.seg = pfx.seg;
 
     uint8_t base_reg = static_cast<uint8_t>(rm | (pfx.rex_b ? 8u : 0u));
@@ -176,12 +201,20 @@ bool decode_modrm_rm(
         }
         out_rm.mem.base = static_cast<X86Reg>(base_bits | (pfx.rex_b ? 8u : 0u));
     } else if (mod == 0u && rm == 5u) {
-        // RIP-relative addressing in 64-bit mode
-        out_rm.mem.rip_relative = true;
-        out_rm.mem.base = X86Reg::NONE;
-        int32_t disp32 = 0;
-        if (!br.read_i32(disp32)) return false;
-        out_rm.mem.disp = disp32;
+        // In 64-bit mode mod==0 rm==5 is RIP-relative; in 32-bit mode it is absolute [disp32].
+        if (pfx.is_32bit) {
+            out_rm.mem.rip_relative = false;
+            out_rm.mem.base = X86Reg::NONE;
+            uint32_t disp32 = 0;
+            if (!br.read_u32(disp32)) return false;
+            out_rm.mem.disp = static_cast<int64_t>(disp32);
+        } else {
+            out_rm.mem.rip_relative = true;
+            out_rm.mem.base = X86Reg::NONE;
+            int32_t disp32 = 0;
+            if (!br.read_i32(disp32)) return false;
+            out_rm.mem.disp = disp32;
+        }
         return true;
     } else {
         out_rm.mem.base = static_cast<X86Reg>(base_reg);
@@ -197,6 +230,13 @@ bool decode_modrm_rm(
         out_rm.mem.disp = disp32;
     }
     return true;
+}
+
+bool decode_modrm_rm(
+    ByteReader& br, const PrefixState& pfx, uint8_t modrm, uint8_t width_bytes,
+    bool is_xmm, Operand& out_rm) {
+    return decode_modrm_rm_kind(
+        br, pfx, modrm, width_bytes, is_xmm ? RmRegKind::Xmm : RmRegKind::Gpr, out_rm);
 }
 
 uint8_t gp_op_size(const PrefixState& pfx, bool default_64 = false) {
@@ -258,9 +298,9 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         if (!br.read_i32(rel)) return false;
         inst.op = InstOp::Jcc;
         inst.cc = static_cast<CondCode>(op2 & 0xFu);
-        inst.op_size = 8;
+        inst.op_size = pfx.is_32bit ? 4 : 8;
         inst.op_count = 1;
-        inst.ops[0] = make_imm(rel, 8);
+        inst.ops[0] = make_imm(rel, 4);
         return true;
     }
 
@@ -335,6 +375,21 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         if (!decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[0])) return false;
         inst.ops[1] = make_gpr((modrm >> 3) & 7u, w, pfx.rex_r, pfx.has_rex);
         return true;
+    }
+
+    // CMPXCHG8B m64 / CMPXCHG16B m128: 0F C7 /1
+    if (op2 == 0xC7u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        const uint8_t mod = (modrm >> 6) & 3u;
+        const uint8_t sub = (modrm >> 3) & 7u;
+        if (mod == 3u || sub != 1u) return false;
+        const bool is16 = (!pfx.is_32bit && pfx.rex_w != 0);
+        const uint8_t w = is16 ? 16 : 8;
+        inst.op = is16 ? InstOp::Cmpxchg16b : InstOp::Cmpxchg8b;
+        inst.op_size = w;
+        inst.op_count = 1;
+        return decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[0]);
     }
 
     // MOVZX / MOVSX: 0F B6, 0F B7, 0F BE, 0F BF
@@ -495,7 +550,7 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
 
     // Baseline SSE/SSE2 data & arithmetic instructions
     if (op2 == 0x10u || op2 == 0x11u || op2 == 0x28u || op2 == 0x29u ||
-        op2 == 0x6Fu || op2 == 0x7Fu) {
+        ((op2 == 0x6Fu || op2 == 0x7Fu) && (pfx.has_f3 || pfx.has_66))) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
         uint8_t w = 16;
@@ -534,7 +589,8 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
     }
 
     if (op2 == 0x54u || op2 == 0x56u || op2 == 0x57u || op2 == 0x58u ||
-        op2 == 0x59u || op2 == 0x5Cu || op2 == 0x5Eu || op2 == 0xEFu) {
+        op2 == 0x59u || op2 == 0x5Cu || op2 == 0x5Eu ||
+        (op2 == 0xEFu && pfx.has_66 && !pfx.has_f2 && !pfx.has_f3)) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
         uint8_t w = 16;
@@ -587,9 +643,27 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
     }
 
     // MOVD / MOVQ xmm <-> gpr/mem: 66 0F 6E, 66 0F 7E, F3 0F 7E
-    if ((op2 == 0x6Eu || op2 == 0x7Eu) && (pfx.has_66 || (op2 == 0x7Eu && pfx.has_f3))) {
+    // and MMX MOVD / MOVQ mm <-> gpr/mem: 0F 6E, 0F 7E (no 66/F2/F3)
+    if ((op2 == 0x6Eu || op2 == 0x7Eu) &&
+        (pfx.has_66 || (op2 == 0x7Eu && pfx.has_f3) || (!pfx.has_f2 && !pfx.has_f3))) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
+        if (!pfx.has_66 && !pfx.has_f3) {
+            uint8_t w = pfx.rex_w ? 8 : 4;
+            if (op2 == 0x6Eu) {
+                inst.op = (w == 8) ? InstOp::MovqToMm : InstOp::MovdToMm;
+                inst.op_size = w;
+                inst.op_count = 2;
+                inst.ops[0] = make_mm((modrm >> 3) & 7u, 8);
+                return decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[1]);
+            }
+            inst.op = (w == 8) ? InstOp::MovqFromMm : InstOp::MovdFromMm;
+            inst.op_size = w;
+            inst.op_count = 2;
+            if (!decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[0])) return false;
+            inst.ops[1] = make_mm((modrm >> 3) & 7u, 8);
+            return true;
+        }
         uint8_t w = (pfx.rex_w || pfx.has_f3) ? 8 : 4;
         if (op2 == 0x6Eu) {
             inst.op = (w == 8) ? InstOp::MovqToXmm : InstOp::MovdToXmm;
@@ -613,42 +687,106 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         return true;
     }
 
-    // SSE2 packed integer / unpack:
-    // 66 0F {14, 15, 60, 61, 62, 63, 67, 68, 6B, 6C, 6D, 74, 76, D4, DB, DE, DF, EB, FB, FC, FE}
-    if ((op2 == 0x14u || op2 == 0x15u || op2 == 0x60u || op2 == 0x61u ||
-         op2 == 0x62u || op2 == 0x63u || op2 == 0x67u || op2 == 0x68u ||
-         op2 == 0x6Bu || op2 == 0x6Cu || op2 == 0x6Du || op2 == 0x74u ||
-         op2 == 0x76u || op2 == 0xD4u || op2 == 0xDBu || op2 == 0xDEu ||
-         op2 == 0xDFu || op2 == 0xEBu || op2 == 0xFBu || op2 == 0xFCu ||
-         op2 == 0xFEu) &&
-        pfx.has_66) {
+    // EMMS: 0F 77 (no 66/F2/F3)
+    if (op2 == 0x77u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) {
+        inst.op = InstOp::Emms;
+        inst.op_count = 0;
+        return true;
+    }
+
+    // MMX MOVQ mm, mm/m64 (0F 6F) / MOVQ mm/m64, mm (0F 7F) (no 66/F2/F3)
+    if ((op2 == 0x6Fu || op2 == 0x7Fu) && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
-        if (op2 == 0x14u) inst.op = InstOp::Unpcklpd;
-        else if (op2 == 0x15u) inst.op = InstOp::Unpckhpd;
-        else if (op2 == 0x60u) inst.op = InstOp::Punpcklbw;
-        else if (op2 == 0x61u) inst.op = InstOp::Punpcklwd;
-        else if (op2 == 0x62u) inst.op = InstOp::Punpckldq;
-        else if (op2 == 0x63u) inst.op = InstOp::Packsswb;
-        else if (op2 == 0x67u) inst.op = InstOp::Packuswb;
-        else if (op2 == 0x68u) inst.op = InstOp::Punpckhbw;
-        else if (op2 == 0x6Bu) inst.op = InstOp::Packssdw;
-        else if (op2 == 0x6Cu) inst.op = InstOp::Punpcklqdq;
-        else if (op2 == 0x6Du) inst.op = InstOp::Punpckhqdq;
-        else if (op2 == 0x74u) inst.op = InstOp::Pcmpeqb;
-        else if (op2 == 0x76u) inst.op = InstOp::Pcmpeqd;
-        else if (op2 == 0xD4u) inst.op = InstOp::Paddq;
-        else if (op2 == 0xDBu) inst.op = InstOp::Pand;
-        else if (op2 == 0xDEu) inst.op = InstOp::Pmaxub;
-        else if (op2 == 0xDFu) inst.op = InstOp::Pandn;
-        else if (op2 == 0xEBu) inst.op = InstOp::Por;
-        else if (op2 == 0xFCu) inst.op = InstOp::Paddb;
-        else if (op2 == 0xFEu) inst.op = InstOp::Paddd;
-        else inst.op = InstOp::Psubq;
-        inst.op_size = 16;
+        const bool is_store = (op2 == 0x7Fu);
+        inst.op = is_store ? InstOp::MovqFromMm : InstOp::MovqToMm;
+        inst.op_size = 8;
         inst.op_count = 2;
-        inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
-        return decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1]);
+        Operand mm_reg = make_mm((modrm >> 3) & 7u, 8);
+        Operand mm_rm{};
+        if (!decode_modrm_rm_kind(br, pfx, modrm, 8, RmRegKind::Mm, mm_rm)) return false;
+        inst.ops[0] = is_store ? mm_rm : mm_reg;
+        inst.ops[1] = is_store ? mm_reg : mm_rm;
+        return true;
+    }
+
+    // SSE2 (66 0F) & MMX (0F) packed integer / unpack ops (Intel SDM Vol. 2A/2B)
+    if (!pfx.has_f2 && !pfx.has_f3 &&
+        ((pfx.has_66 && (op2 == 0x14u || op2 == 0x15u || op2 == 0x60u || op2 == 0x61u ||
+                         op2 == 0x62u || op2 == 0x63u || op2 == 0x64u || op2 == 0x65u ||
+                         op2 == 0x66u || op2 == 0x67u || op2 == 0x68u || op2 == 0x69u ||
+                         op2 == 0x6Au || op2 == 0x6Bu || op2 == 0x6Cu || op2 == 0x6Du ||
+                         op2 == 0x74u || op2 == 0x75u || op2 == 0x76u || op2 == 0xD4u ||
+                         op2 == 0xD5u || op2 == 0xDBu || op2 == 0xDEu || op2 == 0xDFu ||
+                         op2 == 0xE5u || op2 == 0xEBu || op2 == 0xF5u || op2 == 0xF8u ||
+                         op2 == 0xF9u || op2 == 0xFAu || op2 == 0xFBu || op2 == 0xFCu ||
+                         op2 == 0xFDu || op2 == 0xFEu)) ||
+         (!pfx.has_66 && (op2 == 0x60u || op2 == 0x61u || op2 == 0x62u || op2 == 0x63u ||
+                          op2 == 0x64u || op2 == 0x65u || op2 == 0x66u || op2 == 0x67u ||
+                          op2 == 0x68u || op2 == 0x69u || op2 == 0x6Au || op2 == 0x6Bu ||
+                          op2 == 0x74u || op2 == 0x75u || op2 == 0x76u || op2 == 0xD1u ||
+                          op2 == 0xD2u || op2 == 0xD3u || op2 == 0xD4u || op2 == 0xD5u ||
+                          op2 == 0xDBu || op2 == 0xDFu || op2 == 0xE1u || op2 == 0xE2u ||
+                          op2 == 0xE5u || op2 == 0xEBu || op2 == 0xEFu || op2 == 0xF1u ||
+                          op2 == 0xF2u || op2 == 0xF3u || op2 == 0xF5u || op2 == 0xF8u ||
+                          op2 == 0xF9u || op2 == 0xFAu || op2 == 0xFBu || op2 == 0xFCu ||
+                          op2 == 0xFDu || op2 == 0xFEu)))) {
+        uint8_t modrm = 0;
+        if (!br.read_u8(modrm)) return false;
+        const bool is_xmm_op = pfx.has_66;
+        const uint8_t w = is_xmm_op ? 16 : 8;
+        switch (op2) {
+        case 0x14u: inst.op = InstOp::Unpcklpd; break;
+        case 0x15u: inst.op = InstOp::Unpckhpd; break;
+        case 0x60u: inst.op = InstOp::Punpcklbw; break;
+        case 0x61u: inst.op = InstOp::Punpcklwd; break;
+        case 0x62u: inst.op = InstOp::Punpckldq; break;
+        case 0x63u: inst.op = InstOp::Packsswb; break;
+        case 0x64u: inst.op = InstOp::Pcmpgtb; break;
+        case 0x65u: inst.op = InstOp::Pcmpgtw; break;
+        case 0x66u: inst.op = InstOp::Pcmpgtd; break;
+        case 0x67u: inst.op = InstOp::Packuswb; break;
+        case 0x68u: inst.op = InstOp::Punpckhbw; break;
+        case 0x69u: inst.op = InstOp::Punpckhwd; break;
+        case 0x6Au: inst.op = InstOp::Punpckhdq; break;
+        case 0x6Bu: inst.op = InstOp::Packssdw; break;
+        case 0x6Cu: inst.op = InstOp::Punpcklqdq; break;
+        case 0x6Du: inst.op = InstOp::Punpckhqdq; break;
+        case 0x74u: inst.op = InstOp::Pcmpeqb; break;
+        case 0x75u: inst.op = InstOp::Pcmpeqw; break;
+        case 0x76u: inst.op = InstOp::Pcmpeqd; break;
+        case 0xD1u: inst.op = InstOp::Psrlw; break;
+        case 0xD2u: inst.op = InstOp::Psrld; break;
+        case 0xD3u: inst.op = InstOp::Psrlq; break;
+        case 0xD4u: inst.op = InstOp::Paddq; break;
+        case 0xD5u: inst.op = InstOp::Pmullw; break;
+        case 0xDBu: inst.op = InstOp::Pand; break;
+        case 0xDEu: inst.op = InstOp::Pmaxub; break;
+        case 0xDFu: inst.op = InstOp::Pandn; break;
+        case 0xE1u: inst.op = InstOp::Psraw; break;
+        case 0xE2u: inst.op = InstOp::Psrad; break;
+        case 0xE5u: inst.op = InstOp::Pmulhw; break;
+        case 0xEBu: inst.op = InstOp::Por; break;
+        case 0xEFu: inst.op = InstOp::Pxor; break;
+        case 0xF1u: inst.op = InstOp::Psllw; break;
+        case 0xF2u: inst.op = InstOp::Pslld; break;
+        case 0xF3u: inst.op = InstOp::Psllq; break;
+        case 0xF5u: inst.op = InstOp::Pmaddwd; break;
+        case 0xF8u: inst.op = InstOp::Psubb; break;
+        case 0xF9u: inst.op = InstOp::Psubw; break;
+        case 0xFAu: inst.op = InstOp::Psubd; break;
+        case 0xFBu: inst.op = InstOp::Psubq; break;
+        case 0xFCu: inst.op = InstOp::Paddb; break;
+        case 0xFDu: inst.op = InstOp::Paddw; break;
+        case 0xFEu: inst.op = InstOp::Paddd; break;
+        default: return false;
+        }
+        inst.op_size = w;
+        inst.op_count = 2;
+        inst.ops[0] = is_xmm_op ? make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r)
+                                : make_mm((modrm >> 3) & 7u, 8);
+        return decode_modrm_rm_kind(
+            br, pfx, modrm, w, is_xmm_op ? RmRegKind::Xmm : RmRegKind::Mm, inst.ops[1]);
     }
 
     // UNPCKLPS xmm1, xmm2/m128 (0F 14 /r) and MOVLHPS xmm1, xmm2 (0F 16 /r, mod==3)
@@ -663,28 +801,35 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         return decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1]);
     }
 
-    // PSHUFD (66 0F 70 /r ib), PSHUFLW (F2 0F 70 /r ib), PSHUFHW (F3 0F 70 /r ib), SHUFPS (0F C6 /r ib)
-    if ((op2 == 0x70u && (pfx.has_66 || pfx.has_f2 || pfx.has_f3)) ||
-        (op2 == 0xC6u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3)) {
+    // PSHUFD (66 0F 70 /r ib), PSHUFLW (F2 0F 70 /r ib), PSHUFHW (F3 0F 70 /r ib),
+    // PSHUFW (0F 70 /r ib), SHUFPS (0F C6 /r ib)
+    if (op2 == 0x70u || (op2 == 0xC6u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3)) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
+        const bool is_mmx_pshufw = (op2 == 0x70u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3);
         if (op2 == 0xC6u) inst.op = InstOp::Shufps;
+        else if (is_mmx_pshufw) inst.op = InstOp::Pshufw;
         else if (pfx.has_66) inst.op = InstOp::Pshufd;
         else if (pfx.has_f3) inst.op = InstOp::Pshufhw;
         else inst.op = InstOp::Pshuflw;
-        inst.op_size = 16;
+        const uint8_t w = is_mmx_pshufw ? 8 : 16;
+        inst.op_size = w;
         inst.op_count = 3;
-        inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
-        if (!decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1])) return false;
+        inst.ops[0] = is_mmx_pshufw ? make_mm((modrm >> 3) & 7u, 8)
+                                    : make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+        if (!decode_modrm_rm_kind(
+                br, pfx, modrm, w, is_mmx_pshufw ? RmRegKind::Mm : RmRegKind::Xmm, inst.ops[1])) {
+            return false;
+        }
         uint8_t imm8 = 0;
         if (!br.read_u8(imm8)) return false;
         inst.ops[2] = make_imm(imm8, 1);
         return true;
     }
 
-    // MOVMSKPS r32, xmm (0F 50 /r) and PMOVMSKB r32, xmm (66 0F D7 /r)
+    // MOVMSKPS r32, xmm (0F 50 /r), PMOVMSKB r32, xmm (66 0F D7 /r), PMOVMSKB r32, mm (0F D7 /r)
     if ((op2 == 0x50u && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) ||
-        (op2 == 0xD7u && pfx.has_66)) {
+        (op2 == 0xD7u && !pfx.has_f2 && !pfx.has_f3)) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
         if (((modrm >> 6) & 3u) != 3u) return false;
@@ -692,12 +837,13 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         inst.op_size = 4;
         inst.op_count = 2;
         inst.ops[0] = make_gpr((modrm >> 3) & 7u, 4, pfx.rex_r, pfx.has_rex);
-        inst.ops[1] = make_xmm(modrm & 7u, 16, pfx.rex_b);
+        const bool is_mm = (op2 == 0xD7u && !pfx.has_66);
+        inst.ops[1] = is_mm ? make_mm(modrm & 7u, 8) : make_xmm(modrm & 7u, 16, pfx.rex_b);
         return true;
     }
 
-    // PSLLQ / PSRLQ xmm, imm8: 66 0F 73 /6 ib, /2 ib
-    if ((op2 == 0x71u || op2 == 0x72u || op2 == 0x73u) && pfx.has_66) {
+    // PSLL*/PSRL*/PSRA* xmm/mm, imm8: (66|none) 0F 71..73 /2,/4,/6 ib
+    if ((op2 == 0x71u || op2 == 0x72u || op2 == 0x73u) && !pfx.has_f2 && !pfx.has_f3) {
         uint8_t modrm = 0;
         if (!br.read_u8(modrm) || (modrm & 0xC0u) != 0xC0u) return false;
         const uint8_t reg_ext = (modrm >> 3) & 7u;
@@ -718,14 +864,15 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
         }
         uint8_t imm8 = 0;
         if (!br.read_u8(imm8)) return false;
-        inst.op_size = 16;
+        const uint8_t w = pfx.has_66 ? 16 : 8;
+        inst.op_size = w;
         inst.op_count = 2;
-        inst.ops[0] = make_xmm(modrm & 7u, 16, pfx.rex_b);
+        inst.ops[0] = pfx.has_66 ? make_xmm(modrm & 7u, 16, pfx.rex_b) : make_mm(modrm & 7u, 8);
         inst.ops[1] = make_imm(imm8, 1);
         return true;
     }
 
-    // 3-byte opcode escape 0F 38 (SSSE3 / SSE4.1 / SSE4.2)
+    // 3-byte opcode escape 0F 38 (SSSE3 / SSE4.1 / SSE4.2 / AES-NI / SHA-NI)
     if (op2 == 0x38u) {
         uint8_t op3 = 0;
         if (!br.read_u8(op3)) return false;
@@ -755,6 +902,11 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
             case 0x3Du: inst.op = InstOp::Pmaxsd; break;
             case 0x3Fu: inst.op = InstOp::Pmaxud; break;
             case 0x40u: inst.op = InstOp::Pmulld; break;
+            case 0xDBu: inst.op = InstOp::Aesimc; break;
+            case 0xDCu: inst.op = InstOp::Aesenc; break;
+            case 0xDDu: inst.op = InstOp::Aesenclast; break;
+            case 0xDEu: inst.op = InstOp::Aesdec; break;
+            case 0xDFu: inst.op = InstOp::Aesdeclast; break;
             default: return false;
             }
             inst.op_size = 16;
@@ -762,15 +914,60 @@ bool decode_two_byte_0f(ByteReader& br, const PrefixState& pfx, DecodedInst& ins
             inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
             return decode_modrm_rm(br, pfx, modrm, src_w, true, inst.ops[1]);
         }
+        if (!pfx.has_66 && !pfx.has_f2 && !pfx.has_f3) {
+            switch (op3) {
+            case 0xC8u: inst.op = InstOp::Sha1nexte; break;
+            case 0xC9u: inst.op = InstOp::Sha1msg1; break;
+            case 0xCAu: inst.op = InstOp::Sha1msg2; break;
+            case 0xCBu: inst.op = InstOp::Sha256rnds2; break;
+            case 0xCCu: inst.op = InstOp::Sha256msg1; break;
+            case 0xCDu: inst.op = InstOp::Sha256msg2; break;
+            default: return false;
+            }
+            inst.op_size = 16;
+            inst.op_count = (op3 == 0xCBu) ? 3 : 2;
+            inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+            if (!decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1])) return false;
+            if (op3 == 0xCBu) {
+                inst.ops[2] = make_xmm(0, 16, false);  // Implicit XMM0
+            }
+            return true;
+        }
         return false;
     }
 
-    // 3-byte opcode escape 0F 3A (ROUND*, PBLENDW, PALIGNR, PEXTR*, PINSR*, INSERTPS)
-    if (op2 == 0x3Au && pfx.has_66) {
+    // 3-byte opcode escape 0F 3A (ROUND*, PBLENDW, PALIGNR, PEXTR*, PINSR*, INSERTPS,
+    // PCLMULQDQ, AESKEYGENASSIST, SHA1RNDS4)
+    if (op2 == 0x3Au && !pfx.has_f2 && !pfx.has_f3) {
         uint8_t op3 = 0;
         if (!br.read_u8(op3)) return false;
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return false;
+        if (!pfx.has_66) {
+            if (op3 == 0xCCu) {
+                inst.op = InstOp::Sha1rnds4;
+                inst.op_size = 16;
+                inst.op_count = 3;
+                inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+                if (!decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1])) return false;
+                uint8_t imm8 = 0;
+                if (!br.read_u8(imm8)) return false;
+                inst.ops[2] = make_imm(imm8, 1);
+                return true;
+            }
+            return false;
+        }
+        if (op3 == 0x44u || op3 == 0xDFu) {
+            inst.op = (op3 == 0x44u) ? InstOp::Pclmulqdq : InstOp::Aeskeygenassist;
+            inst.op_size = 16;
+            inst.op_count = 3;
+            inst.ops[0] = make_xmm((modrm >> 3) & 7u, 16, pfx.rex_r);
+            if (!decode_modrm_rm(br, pfx, modrm, 16, true, inst.ops[1])) return false;
+            uint8_t imm8 = 0;
+            if (!br.read_u8(imm8)) return false;
+            inst.ops[2] = make_imm(imm8, 1);
+            return true;
+        }
         if (op3 == 0x08u || op3 == 0x09u || op3 == 0x0Au || op3 == 0x0Bu ||
             op3 == 0x0Eu || op3 == 0x0Fu || op3 == 0x21u) {
             uint8_t src_w = 16;
@@ -1274,11 +1471,229 @@ bool decode_vex(ByteReader& br, uint8_t vex_opc, PrefixState base_pfx, DecodedIn
     return false;
 }
 
+bool decode_x87(ByteReader& br, uint8_t esc_opc, const PrefixState& pfx, DecodedInst& inst) {
+    uint8_t modrm = 0;
+    if (!br.read_u8(modrm)) return false;
+    const uint8_t mod = (modrm >> 6) & 3u;
+    const uint8_t reg = (modrm >> 3) & 7u;
+    const uint8_t rm = modrm & 7u;
+
+    if (mod != 3u) {
+        // Memory operand x87 instructions (Intel SDM Vol. 2A/2B x87 tables)
+        uint8_t mem_w = 4;
+        switch (esc_opc) {
+        case 0xD8u: {
+            static constexpr InstOp kOps[8] = {
+                InstOp::Fadd, InstOp::Fmul, InstOp::Fcom, InstOp::Fcomp,
+                InstOp::Fsub, InstOp::Fsubr, InstOp::Fdiv, InstOp::Fdivr};
+            inst.op = kOps[reg];
+            mem_w = 4;
+            break;
+        }
+        case 0xD9u:
+            if (reg == 0u) { inst.op = InstOp::Fld; mem_w = 4; }
+            else if (reg == 2u) { inst.op = InstOp::Fst; mem_w = 4; }
+            else if (reg == 3u) { inst.op = InstOp::Fstp; mem_w = 4; }
+            else if (reg == 5u) { inst.op = InstOp::Fldcw; mem_w = 2; }
+            else if (reg == 7u) { inst.op = InstOp::Fnstcw; mem_w = 2; }
+            else return false;
+            break;
+        case 0xDAu: {
+            static constexpr InstOp kOps[8] = {
+                InstOp::Fiadd, InstOp::Fimul, InstOp::Fcom, InstOp::Fcomp,
+                InstOp::Fisub, InstOp::Fisubr, InstOp::Fidiv, InstOp::Fidivr};
+            if (reg == 2u || reg == 3u) return false;
+            inst.op = kOps[reg];
+            mem_w = 4;
+            break;
+        }
+        case 0xDBu:
+            if (reg == 0u) { inst.op = InstOp::Fild; mem_w = 4; }
+            else if (reg == 2u) { inst.op = InstOp::Fist; mem_w = 4; }
+            else if (reg == 3u) { inst.op = InstOp::Fistp; mem_w = 4; }
+            else if (reg == 5u) { inst.op = InstOp::Fld; mem_w = 10; }
+            else if (reg == 7u) { inst.op = InstOp::Fstp; mem_w = 10; }
+            else return false;
+            break;
+        case 0xDCu: {
+            static constexpr InstOp kOps[8] = {
+                InstOp::Fadd, InstOp::Fmul, InstOp::Fcom, InstOp::Fcomp,
+                InstOp::Fsub, InstOp::Fsubr, InstOp::Fdiv, InstOp::Fdivr};
+            inst.op = kOps[reg];
+            mem_w = 8;
+            break;
+        }
+        case 0xDDu:
+            if (reg == 0u) { inst.op = InstOp::Fld; mem_w = 8; }
+            else if (reg == 2u) { inst.op = InstOp::Fst; mem_w = 8; }
+            else if (reg == 3u) { inst.op = InstOp::Fstp; mem_w = 8; }
+            else if (reg == 7u) { inst.op = InstOp::Fnstsw; mem_w = 2; }
+            else return false;
+            break;
+        case 0xDEu: {
+            static constexpr InstOp kOps[8] = {
+                InstOp::Fiadd, InstOp::Fimul, InstOp::Fcom, InstOp::Fcomp,
+                InstOp::Fisub, InstOp::Fisubr, InstOp::Fidiv, InstOp::Fidivr};
+            if (reg == 2u || reg == 3u) return false;
+            inst.op = kOps[reg];
+            mem_w = 2;
+            break;
+        }
+        case 0xDFu:
+            if (reg == 0u) { inst.op = InstOp::Fild; mem_w = 2; }
+            else if (reg == 2u) { inst.op = InstOp::Fist; mem_w = 2; }
+            else if (reg == 3u) { inst.op = InstOp::Fistp; mem_w = 2; }
+            else if (reg == 5u) { inst.op = InstOp::Fild; mem_w = 8; }
+            else if (reg == 7u) { inst.op = InstOp::Fistp; mem_w = 8; }
+            else return false;
+            break;
+        default:
+            return false;
+        }
+        inst.op_size = mem_w;
+        inst.op_count = 1;
+        return decode_modrm_rm(br, pfx, modrm, mem_w, false, inst.ops[0]);
+    }
+
+    // Register-operand x87 encodings (mod == 3)
+    inst.op_size = 8;
+    switch (esc_opc) {
+    case 0xD8u: {
+        static constexpr InstOp kOps[8] = {
+            InstOp::Fadd, InstOp::Fmul, InstOp::Fcom, InstOp::Fcomp,
+            InstOp::Fsub, InstOp::Fsubr, InstOp::Fdiv, InstOp::Fdivr};
+        inst.op = kOps[reg];
+        if (reg == 2u || reg == 3u) {
+            inst.op_count = 1;
+            inst.ops[0] = make_st(rm);
+        } else {
+            inst.op_count = 2;
+            inst.ops[0] = make_st(0);
+            inst.ops[1] = make_st(rm);
+        }
+        return true;
+    }
+    case 0xD9u:
+        if (reg == 0u) { inst.op = InstOp::Fld; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        if (reg == 1u) { inst.op = InstOp::Fxch; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        if (modrm == 0xD0u) { inst.op = InstOp::Fnop; inst.op_count = 0; return true; }
+        switch (modrm) {
+        case 0xE0u: inst.op = InstOp::Fchs; break;
+        case 0xE1u: inst.op = InstOp::Fabs; break;
+        case 0xE4u: inst.op = InstOp::Ftst; break;
+        case 0xE5u: inst.op = InstOp::Fxam; break;
+        case 0xE8u: inst.op = InstOp::Fld1; break;
+        case 0xE9u: inst.op = InstOp::Fldl2t; break;
+        case 0xEAu: inst.op = InstOp::Fldl2e; break;
+        case 0xEBu: inst.op = InstOp::Fldpi; break;
+        case 0xECu: inst.op = InstOp::Fldlg2; break;
+        case 0xEDu: inst.op = InstOp::Fldln2; break;
+        case 0xEEu: inst.op = InstOp::Fldz; break;
+        case 0xF0u: inst.op = InstOp::F2xm1; break;
+        case 0xF1u: inst.op = InstOp::Fyl2x; break;
+        case 0xF2u: inst.op = InstOp::Fptan; break;
+        case 0xF3u: inst.op = InstOp::Fpatan; break;
+        case 0xFAu: inst.op = InstOp::Fsqrt; break;
+        case 0xFBu: inst.op = InstOp::Fsincos; break;
+        case 0xFCu: inst.op = InstOp::Frndint; break;
+        case 0xFDu: inst.op = InstOp::Fscale; break;
+        case 0xFEu: inst.op = InstOp::Fsin; break;
+        case 0xFFu: inst.op = InstOp::Fcos; break;
+        default: return false;
+        }
+        inst.op_count = 0;
+        return true;
+    case 0xDAu:
+        if (modrm == 0xE9u) { inst.op = InstOp::Fucompp; inst.op_count = 0; return true; }
+        if (reg <= 3u) {
+            static constexpr CondCode kCc[4] = {CondCode::B, CondCode::E, CondCode::BE, CondCode::P};
+            inst.op = InstOp::Fcmovcc;
+            inst.cc = kCc[reg];
+            inst.op_count = 2;
+            inst.ops[0] = make_st(0);
+            inst.ops[1] = make_st(rm);
+            return true;
+        }
+        return false;
+    case 0xDBu:
+        if (modrm == 0xE3u) { inst.op = InstOp::Fninit; inst.op_count = 0; return true; }
+        if (reg <= 3u) {
+            static constexpr CondCode kCc[4] = {CondCode::AE, CondCode::NE, CondCode::A, CondCode::NP};
+            inst.op = InstOp::Fcmovcc;
+            inst.cc = kCc[reg];
+            inst.op_count = 2;
+            inst.ops[0] = make_st(0);
+            inst.ops[1] = make_st(rm);
+            return true;
+        }
+        if (reg == 5u || reg == 6u) {
+            inst.op = (reg == 5u) ? InstOp::Fucomi : InstOp::Fcomi;
+            inst.op_count = 2;
+            inst.ops[0] = make_st(0);
+            inst.ops[1] = make_st(rm);
+            return true;
+        }
+        return false;
+    case 0xDCu: {
+        // Intel SDM Vol. 2A: DC E0..EF = FSUBR ST(i), ST(0); DC E8..EF = FSUB ST(i), ST(0);
+        // DC F0..F7 = FDIVR ST(i), ST(0); DC F8..FF = FDIV ST(i), ST(0).
+        static constexpr InstOp kOps[8] = {
+            InstOp::Fadd, InstOp::Fmul, InstOp::Invalid, InstOp::Invalid,
+            InstOp::Fsubr, InstOp::Fsub, InstOp::Fdivr, InstOp::Fdiv};
+        if (kOps[reg] == InstOp::Invalid) return false;
+        inst.op = kOps[reg];
+        inst.op_count = 2;
+        inst.ops[0] = make_st(rm);
+        inst.ops[1] = make_st(0);
+        return true;
+    }
+    case 0xDDu:
+        if (reg == 0u) { inst.op = InstOp::Ffree; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        if (reg == 2u) { inst.op = InstOp::Fst; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        if (reg == 3u) { inst.op = InstOp::Fstp; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        if (reg == 4u) { inst.op = InstOp::Fucom; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        if (reg == 5u) { inst.op = InstOp::Fucomp; inst.op_count = 1; inst.ops[0] = make_st(rm); return true; }
+        return false;
+    case 0xDEu: {
+        if (modrm == 0xD9u) { inst.op = InstOp::Fcompp; inst.op_count = 0; return true; }
+        static constexpr InstOp kOps[8] = {
+            InstOp::Faddp, InstOp::Fmulp, InstOp::Invalid, InstOp::Invalid,
+            InstOp::Fsubrp, InstOp::Fsubp, InstOp::Fdivrp, InstOp::Fdivp};
+        if (kOps[reg] == InstOp::Invalid) return false;
+        inst.op = kOps[reg];
+        inst.op_count = 2;
+        inst.ops[0] = make_st(rm);
+        inst.ops[1] = make_st(0);
+        return true;
+    }
+    case 0xDFu:
+        if (modrm == 0xE0u) {
+            inst.op = InstOp::Fnstsw;
+            inst.op_size = 2;
+            inst.op_count = 1;
+            inst.ops[0] = make_gpr(static_cast<uint8_t>(X86Reg::RAX), 2, false, false);
+            return true;
+        }
+        if (reg == 5u || reg == 6u) {
+            inst.op = (reg == 5u) ? InstOp::Fucomip : InstOp::Fcomip;
+            inst.op_count = 2;
+            inst.ops[0] = make_st(0);
+            inst.ops[1] = make_st(rm);
+            return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
 }  // namespace
 
-std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_t runtime_addr) {
+std::optional<DecodedInst> decode_x86(
+    std::span<const uint8_t> bytes, uint64_t runtime_addr, DecodeMode mode) {
     ByteReader br(bytes);
     PrefixState pfx{};
+    pfx.is_32bit = (mode == DecodeMode::X86_32);
 
     // Step 1: Parse legacy prefixes (maximum x86 instruction length is 15 bytes)
     uint8_t opc = 0;
@@ -1295,8 +1710,8 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         break;
     }
 
-    // Step 2: Optional REX prefix (0x40..0x4F)
-    if (opc >= 0x40u && opc <= 0x4Fu) {
+    // Step 2: Optional REX prefix (0x40..0x4F) in 64-bit mode only; in 32-bit mode 0x40..0x4F are INC/DEC.
+    if (!pfx.is_32bit && opc >= 0x40u && opc <= 0x4Fu) {
         pfx.has_rex = true;
         pfx.rex_w = (opc >> 3) & 1u;
         pfx.rex_r = (opc >> 2) & 1u;
@@ -1307,6 +1722,7 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
 
     DecodedInst inst{};
     inst.address = runtime_addr;
+    inst.is_32bit = pfx.is_32bit;
     inst.has_lock = pfx.has_lock;
     inst.has_rex = pfx.has_rex;
     inst.has_66 = pfx.has_66;
@@ -1315,12 +1731,27 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
 
     bool ok = false;
     const uint8_t reg_w = gp_op_size(pfx);
+    const uint8_t stack_w = pfx.is_32bit ? (pfx.has_66 ? 2u : 4u) : (pfx.has_66 ? 2u : 8u);
+    const uint8_t branch_w = pfx.is_32bit ? 4u : 8u;
 
+    const bool vex_32_ok = !pfx.is_32bit || (br.can_read(1) && (br.peek(0) & 0xC0u) == 0xC0u);
     if (!pfx.has_rex && !pfx.has_66 && !pfx.has_f2 && !pfx.has_f3 && !pfx.has_lock &&
-        (opc == 0xC4u || opc == 0xC5u)) {
+        (opc == 0xC4u || opc == 0xC5u) && vex_32_ok) {
         ok = decode_vex(br, opc, pfx, inst);
     } else if (opc == 0x0Fu) {
         ok = decode_two_byte_0f(br, pfx, inst);
+    } else if (pfx.is_32bit && opc >= 0x40u && opc <= 0x4Fu) {
+        // 32-bit protected mode INC r32/r16 (0x40..0x47) and DEC r32/r16 (0x48..0x4F)
+        inst.op = (opc < 0x48u) ? InstOp::Inc : InstOp::Dec;
+        inst.op_size = reg_w;
+        inst.op_count = 1;
+        inst.ops[0] = make_gpr(opc & 7u, reg_w, false, false);
+        ok = true;
+    } else if (pfx.is_32bit && (opc == 0x60u || opc == 0x61u)) {
+        inst.op = (opc == 0x60u) ? InstOp::Pushad : InstOp::Popad;
+        inst.op_size = reg_w;
+        inst.op_count = 0;
+        ok = true;
     } else if ((opc & 0xC0u) == 0x00u && (opc & 0x07u) <= 5u) {
         // Primary ALU groups 00..3D
         const uint8_t alu_idx = (opc >> 3) & 7u;
@@ -1351,15 +1782,14 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
             ok = true;
         }
     } else if (opc >= 0x50u && opc <= 0x5Fu) {
-        // PUSH / POP r64/r16
-        uint8_t w = pfx.has_66 ? 2 : 8;
+        // PUSH / POP r
         inst.op = (opc < 0x58u) ? InstOp::Push : InstOp::Pop;
-        inst.op_size = w;
+        inst.op_size = stack_w;
         inst.op_count = 1;
-        inst.ops[0] = make_gpr(opc & 7u, w, pfx.rex_b, pfx.has_rex);
+        inst.ops[0] = make_gpr(opc & 7u, stack_w, pfx.rex_b, pfx.has_rex);
         ok = true;
-    } else if (opc == 0x63u) {
-        // MOVSXD r, r/m32
+    } else if (opc == 0x63u && !pfx.is_32bit) {
+        // MOVSXD r, r/m32 (64-bit mode)
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return std::nullopt;
         inst.op = InstOp::Movsxd;
@@ -1373,7 +1803,7 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         uint8_t imm_w = (opc == 0x6Au) ? 1 : (pfx.has_66 ? 2 : 4);
         if (!br.read_imm_sext(imm_w, imm)) return std::nullopt;
         inst.op = InstOp::Push;
-        inst.op_size = pfx.has_66 ? 2 : 8;
+        inst.op_size = stack_w;
         inst.op_count = 1;
         inst.ops[0] = make_imm(imm, imm_w);
         ok = true;
@@ -1397,7 +1827,7 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         if (!br.read_i8(rel)) return std::nullopt;
         inst.op = InstOp::Jcc;
         inst.cc = static_cast<CondCode>(opc & 0xFu);
-        inst.op_size = 8;
+        inst.op_size = branch_w;
         inst.op_count = 1;
         inst.ops[0] = make_imm(rel, 1);
         ok = true;
@@ -1463,15 +1893,14 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         inst.ops[0] = make_gpr((modrm >> 3) & 7u, reg_w, pfx.rex_r, pfx.has_rex);
         ok = decode_modrm_rm(br, pfx, modrm, reg_w, false, inst.ops[1]);
     } else if (opc == 0x8Fu) {
-        // POP r/m64 (/0)
+        // POP r/m (/0)
         uint8_t modrm = 0;
         if (!br.read_u8(modrm)) return std::nullopt;
         if (((modrm >> 3) & 7u) != 0u) return std::nullopt;
-        uint8_t w = pfx.has_66 ? 2 : 8;
         inst.op = InstOp::Pop;
-        inst.op_size = w;
+        inst.op_size = stack_w;
         inst.op_count = 1;
-        ok = decode_modrm_rm(br, pfx, modrm, w, false, inst.ops[0]);
+        ok = decode_modrm_rm(br, pfx, modrm, stack_w, false, inst.ops[0]);
     } else if (opc >= 0x90u && opc <= 0x97u) {
         // NOP / PAUSE / XCHG rAX, r
         uint8_t idx = opc & 7u;
@@ -1490,16 +1919,65 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
         inst.op = (opc == 0x98u) ? InstOp::CbwCwdeCdqe : InstOp::CwdCdqCqo;
         inst.op_size = reg_w;
         ok = true;
+    } else if (opc == 0x9Bu) {
+        inst.op = InstOp::Fwait;
+        inst.op_count = 0;
+        ok = true;
+    } else if (opc >= 0xA0u && opc <= 0xA3u) {
+        // MOV AL/rAX <-> moffs
+        const uint8_t w = (opc & 1u) ? reg_w : 1;
+        const uint8_t addr_w = (pfx.is_32bit || pfx.has_67) ? 4 : 8;
+        uint64_t moffs = 0;
+        if (addr_w == 4) {
+            uint32_t v32 = 0;
+            if (!br.read_u32(v32)) return std::nullopt;
+            moffs = v32;
+        } else {
+            if (!br.read_u64(moffs)) return std::nullopt;
+        }
+        Operand mem_op{};
+        mem_op.kind = OperandKind::Mem;
+        mem_op.width_bytes = w;
+        mem_op.mem.base = X86Reg::NONE;
+        mem_op.mem.addr_size = addr_w;
+        mem_op.mem.seg = pfx.seg;
+        mem_op.mem.disp = static_cast<int64_t>(moffs);
+        Operand acc = make_gpr(0, w, false, pfx.has_rex);
+        const bool store = (opc >= 0xA2u);
+        inst.op = InstOp::Mov;
+        inst.op_size = w;
+        inst.op_count = 2;
+        inst.ops[0] = store ? mem_op : acc;
+        inst.ops[1] = store ? acc : mem_op;
+        ok = true;
     } else if (opc == 0xA4u || opc == 0xA5u) {
         // MOVSB / MOVSW / MOVSD / MOVSQ
         inst.op = InstOp::Movs;
         inst.op_size = (opc == 0xA4u) ? 1 : reg_w;
         inst.op_count = 0;
         ok = true;
+    } else if (opc == 0xA6u || opc == 0xA7u) {
+        // CMPSB / CMPSW / CMPSD / CMPSQ
+        inst.op = InstOp::Cmps;
+        inst.op_size = (opc == 0xA6u) ? 1 : reg_w;
+        inst.op_count = 0;
+        ok = true;
     } else if (opc == 0xAAu || opc == 0xABu) {
         // STOSB / STOSW / STOSD / STOSQ
         inst.op = InstOp::Stos;
         inst.op_size = (opc == 0xAAu) ? 1 : reg_w;
+        inst.op_count = 0;
+        ok = true;
+    } else if (opc == 0xACu || opc == 0xADu) {
+        // LODSB / LODSW / LODSD / LODSQ
+        inst.op = InstOp::Lods;
+        inst.op_size = (opc == 0xACu) ? 1 : reg_w;
+        inst.op_count = 0;
+        ok = true;
+    } else if (opc == 0xAEu || opc == 0xAFu) {
+        // SCASB / SCASW / SCASD / SCASQ
+        inst.op = InstOp::Scas;
+        inst.op_size = (opc == 0xAEu) ? 1 : reg_w;
         inst.op_count = 0;
         ok = true;
     } else if (opc == 0xA8u || opc == 0xA9u) {
@@ -1551,7 +2029,7 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
     } else if (opc == 0xC3u || opc == 0xC2u) {
         // RET / RET imm16
         inst.op = InstOp::Ret;
-        inst.op_size = 8;
+        inst.op_size = stack_w;
         if (opc == 0xC2u) {
             uint16_t imm16 = 0;
             if (!br.read_u16(imm16)) return std::nullopt;
@@ -1577,15 +2055,18 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
     } else if (opc == 0xC9u) {
         // LEAVE
         inst.op = InstOp::Leave;
-        inst.op_size = 8;
+        inst.op_size = stack_w;
         ok = true;
     } else if (opc == 0xCCu) {
         inst.op = InstOp::Int3;
         ok = true;
+    } else if (opc >= 0xD8u && opc <= 0xDFu) {
+        // x87 FPU escape opcodes
+        ok = decode_x87(br, opc, pfx, inst);
     } else if (opc == 0xE8u || opc == 0xE9u || opc == 0xEBu) {
         // CALL rel32, JMP rel32, JMP rel8
         inst.op = (opc == 0xE8u) ? InstOp::Call : InstOp::Jmp;
-        inst.op_size = 8;
+        inst.op_size = branch_w;
         inst.op_count = 1;
         if (opc == 0xEBu) {
             int8_t rel8 = 0;
@@ -1647,9 +2128,10 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
                 if (sub == 2u) inst.op = InstOp::Call;
                 else if (sub == 4u) inst.op = InstOp::Jmp;
                 else inst.op = InstOp::Push;
-                inst.op_size = 8;
+                const uint8_t target_w = pfx.is_32bit ? (pfx.has_66 ? 2u : 4u) : 8u;
+                inst.op_size = target_w;
                 inst.op_count = 1;
-                ok = decode_modrm_rm(br, pfx, modrm, 8, false, inst.ops[0]);
+                ok = decode_modrm_rm(br, pfx, modrm, target_w, false, inst.ops[0]);
             }
         }
     }
@@ -1657,6 +2139,14 @@ std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_
     if (!ok || br.pos() > 15u) return std::nullopt;
     inst.length = static_cast<uint8_t>(br.pos());
     return inst;
+}
+
+std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_t runtime_addr) {
+    return decode_x86(bytes, runtime_addr, DecodeMode::X86_64);
+}
+
+std::optional<DecodedInst> decode_x86_32(std::span<const uint8_t> bytes, uint64_t runtime_addr) {
+    return decode_x86(bytes, runtime_addr, DecodeMode::X86_32);
 }
 
 uint64_t defined_rflags_mask(const DecodedInst& inst) {
@@ -1670,7 +2160,17 @@ uint64_t defined_rflags_mask(const DecodedInst& inst) {
     case InstOp::Neg:
     case InstOp::Xadd:
     case InstOp::Cmpxchg:
+    case InstOp::Cmps:
+    case InstOp::Scas:
         return rflags::ARITH_MASK;
+    case InstOp::Cmpxchg8b:
+    case InstOp::Cmpxchg16b:
+        return rflags::ZF;
+    case InstOp::Fcomi:
+    case InstOp::Fcomip:
+    case InstOp::Fucomi:
+    case InstOp::Fucomip:
+        return rflags::ZF | rflags::PF | rflags::CF | rflags::OF | rflags::SF | rflags::AF;
     case InstOp::Inc:
     case InstOp::Dec:
         // INC and DEC leave CF untouched; all remaining arithmetic flags are defined
@@ -1745,6 +2245,46 @@ uint64_t defined_rflags_mask(const DecodedInst& inst) {
     case InstOp::Shrx:
     case InstOp::Rorx:
     case InstOp::Mulx:
+    case InstOp::Aesenc:
+    case InstOp::Aesenclast:
+    case InstOp::Aesdec:
+    case InstOp::Aesdeclast:
+    case InstOp::Aesimc:
+    case InstOp::Aeskeygenassist:
+    case InstOp::Pclmulqdq:
+    case InstOp::Sha1rnds4:
+    case InstOp::Sha1nexte:
+    case InstOp::Sha1msg1:
+    case InstOp::Sha1msg2:
+    case InstOp::Sha256rnds2:
+    case InstOp::Sha256msg1:
+    case InstOp::Sha256msg2:
+    case InstOp::Emms:
+    case InstOp::MovdToMm:
+    case InstOp::MovdFromMm:
+    case InstOp::MovqToMm:
+    case InstOp::MovqFromMm:
+    case InstOp::Paddw:
+    case InstOp::Psubb:
+    case InstOp::Psubw:
+    case InstOp::Psubd:
+    case InstOp::Pcmpeqw:
+    case InstOp::Pcmpgtb:
+    case InstOp::Pcmpgtw:
+    case InstOp::Pcmpgtd:
+    case InstOp::Pmulhw:
+    case InstOp::Pmullw:
+    case InstOp::Pmaddwd:
+    case InstOp::Pshufw:
+    case InstOp::Punpckhwd:
+    case InstOp::Punpckhdq:
+    case InstOp::Movs:
+    case InstOp::Stos:
+    case InstOp::Lods:
+    case InstOp::Pushad:
+    case InstOp::Popad:
+    case InstOp::Fcmovcc:
+    case InstOp::Fwait:
         return 0ULL;
     case InstOp::Andn:
     case InstOp::Blsi:
@@ -2076,6 +2616,110 @@ std::string_view op_name(InstOp op) {
     case InstOp::Shrx: return "shrx";
     case InstOp::Rorx: return "rorx";
     case InstOp::Mulx: return "mulx";
+    case InstOp::Cmpxchg8b: return "cmpxchg8b";
+    case InstOp::Cmpxchg16b: return "cmpxchg16b";
+    case InstOp::Pushad: return "pushad";
+    case InstOp::Popad: return "popad";
+    case InstOp::Cmps: return "cmps";
+    case InstOp::Scas: return "scas";
+    case InstOp::Lods: return "lods";
+    case InstOp::Paddw: return "paddw";
+    case InstOp::Psubb: return "psubb";
+    case InstOp::Psubw: return "psubw";
+    case InstOp::Psubd: return "psubd";
+    case InstOp::Pcmpeqw: return "pcmpeqw";
+    case InstOp::Pcmpgtb: return "pcmpgtb";
+    case InstOp::Pcmpgtw: return "pcmpgtw";
+    case InstOp::Pcmpgtd: return "pcmpgtd";
+    case InstOp::Pmulhw: return "pmulhw";
+    case InstOp::Pmullw: return "pmullw";
+    case InstOp::Pmaddwd: return "pmaddwd";
+    case InstOp::Pshufw: return "pshufw";
+    case InstOp::Punpckhwd: return "punpckhwd";
+    case InstOp::Punpckhdq: return "punpckhdq";
+    case InstOp::Emms: return "emms";
+    case InstOp::MovdToMm: return "movd";
+    case InstOp::MovdFromMm: return "movd";
+    case InstOp::MovqToMm: return "movq";
+    case InstOp::MovqFromMm: return "movq";
+    case InstOp::Aesenc: return "aesenc";
+    case InstOp::Aesenclast: return "aesenclast";
+    case InstOp::Aesdec: return "aesdec";
+    case InstOp::Aesdeclast: return "aesdeclast";
+    case InstOp::Aesimc: return "aesimc";
+    case InstOp::Aeskeygenassist: return "aeskeygenassist";
+    case InstOp::Pclmulqdq: return "pclmulqdq";
+    case InstOp::Sha1rnds4: return "sha1rnds4";
+    case InstOp::Sha1nexte: return "sha1nexte";
+    case InstOp::Sha1msg1: return "sha1msg1";
+    case InstOp::Sha1msg2: return "sha1msg2";
+    case InstOp::Sha256rnds2: return "sha256rnds2";
+    case InstOp::Sha256msg1: return "sha256msg1";
+    case InstOp::Sha256msg2: return "sha256msg2";
+    case InstOp::Fld: return "fld";
+    case InstOp::Fst: return "fst";
+    case InstOp::Fstp: return "fstp";
+    case InstOp::Fild: return "fild";
+    case InstOp::Fist: return "fist";
+    case InstOp::Fistp: return "fistp";
+    case InstOp::Fadd: return "fadd";
+    case InstOp::Faddp: return "faddp";
+    case InstOp::Fsub: return "fsub";
+    case InstOp::Fsubp: return "fsubp";
+    case InstOp::Fsubr: return "fsubr";
+    case InstOp::Fsubrp: return "fsubrp";
+    case InstOp::Fmul: return "fmul";
+    case InstOp::Fmulp: return "fmulp";
+    case InstOp::Fdiv: return "fdiv";
+    case InstOp::Fdivp: return "fdivp";
+    case InstOp::Fdivr: return "fdivr";
+    case InstOp::Fdivrp: return "fdivrp";
+    case InstOp::Fiadd: return "fiadd";
+    case InstOp::Fisub: return "fisub";
+    case InstOp::Fisubr: return "fisubr";
+    case InstOp::Fimul: return "fimul";
+    case InstOp::Fidiv: return "fidiv";
+    case InstOp::Fidivr: return "fidivr";
+    case InstOp::Fcom: return "fcom";
+    case InstOp::Fcomp: return "fcomp";
+    case InstOp::Fcompp: return "fcompp";
+    case InstOp::Fucom: return "fucom";
+    case InstOp::Fucomp: return "fucomp";
+    case InstOp::Fucompp: return "fucompp";
+    case InstOp::Fcomi: return "fcomi";
+    case InstOp::Fcomip: return "fcomip";
+    case InstOp::Fucomi: return "fucomi";
+    case InstOp::Fucomip: return "fucomip";
+    case InstOp::Fchs: return "fchs";
+    case InstOp::Fabs: return "fabs";
+    case InstOp::Fsqrt: return "fsqrt";
+    case InstOp::Ftst: return "ftst";
+    case InstOp::Fxam: return "fxam";
+    case InstOp::Fld1: return "fld1";
+    case InstOp::Fldl2t: return "fldl2t";
+    case InstOp::Fldl2e: return "fldl2e";
+    case InstOp::Fldpi: return "fldpi";
+    case InstOp::Fldlg2: return "fldlg2";
+    case InstOp::Fldln2: return "fldln2";
+    case InstOp::Fldz: return "fldz";
+    case InstOp::Fxch: return "fxch";
+    case InstOp::Fnop: return "fnop";
+    case InstOp::Fnstsw: return "fnstsw";
+    case InstOp::Fnstcw: return "fnstcw";
+    case InstOp::Fldcw: return "fldcw";
+    case InstOp::Fninit: return "fninit";
+    case InstOp::Ffree: return "ffree";
+    case InstOp::Fcmovcc: return "fcmovcc";
+    case InstOp::Fsin: return "fsin";
+    case InstOp::Fcos: return "fcos";
+    case InstOp::Fsincos: return "fsincos";
+    case InstOp::Fptan: return "fptan";
+    case InstOp::Fpatan: return "fpatan";
+    case InstOp::F2xm1: return "f2xm1";
+    case InstOp::Fyl2x: return "fyl2x";
+    case InstOp::Fscale: return "fscale";
+    case InstOp::Frndint: return "frndint";
+    case InstOp::Fwait: return "fwait";
     }
     return "unknown";
 }

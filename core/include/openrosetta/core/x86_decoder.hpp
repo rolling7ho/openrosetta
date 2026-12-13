@@ -65,6 +65,8 @@ enum class InstOp : uint16_t {
     Btc,
     // Atomic RMW
     Cmpxchg,
+    Cmpxchg8b,
+    Cmpxchg16b,
     Xadd,
     // Control flow, stack, string, & system
     Jmp,
@@ -72,10 +74,15 @@ enum class InstOp : uint16_t {
     Call,
     Ret,
     Leave,
+    Pushad,
+    Popad,
     Cld,
     Std,
     Movs,
     Stos,
+    Cmps,
+    Scas,
+    Lods,
     Nop,
     Syscall,
     Int3,
@@ -142,6 +149,105 @@ enum class InstOp : uint16_t {
     Pextrq,
     Pblendw,
     Paddd,
+    Paddw,
+    Psubb,
+    Psubw,
+    Psubd,
+    Pcmpeqw,
+    Pcmpgtb,
+    Pcmpgtw,
+    Pcmpgtd,
+    Pmulhw,
+    Pmullw,
+    Pmaddwd,
+    Pshufw,
+    Punpckhwd,
+    Punpckhdq,
+    Emms,
+    MovdToMm,
+    MovdFromMm,
+    MovqToMm,
+    MovqFromMm,
+    // AES-NI / PCLMULQDQ / SHA-NI
+    Aesenc,
+    Aesenclast,
+    Aesdec,
+    Aesdeclast,
+    Aesimc,
+    Aeskeygenassist,
+    Pclmulqdq,
+    Sha1rnds4,
+    Sha1nexte,
+    Sha1msg1,
+    Sha1msg2,
+    Sha256rnds2,
+    Sha256msg1,
+    Sha256msg2,
+    // x87 FPU stack
+    Fld,
+    Fst,
+    Fstp,
+    Fild,
+    Fist,
+    Fistp,
+    Fadd,
+    Faddp,
+    Fsub,
+    Fsubp,
+    Fsubr,
+    Fsubrp,
+    Fmul,
+    Fmulp,
+    Fdiv,
+    Fdivp,
+    Fdivr,
+    Fdivrp,
+    Fiadd,
+    Fisub,
+    Fisubr,
+    Fimul,
+    Fidiv,
+    Fidivr,
+    Fcom,
+    Fcomp,
+    Fcompp,
+    Fucom,
+    Fucomp,
+    Fucompp,
+    Fcomi,
+    Fcomip,
+    Fucomi,
+    Fucomip,
+    Fchs,
+    Fabs,
+    Fsqrt,
+    Ftst,
+    Fxam,
+    Fld1,
+    Fldl2t,
+    Fldl2e,
+    Fldpi,
+    Fldlg2,
+    Fldln2,
+    Fldz,
+    Fxch,
+    Fnop,
+    Fnstsw,
+    Fnstcw,
+    Fldcw,
+    Fninit,
+    Ffree,
+    Fcmovcc,
+    Fsin,
+    Fcos,
+    Fsincos,
+    Fptan,
+    Fpatan,
+    F2xm1,
+    Fyl2x,
+    Fscale,
+    Frndint,
+    Fwait,
     Pshufd,
     Pand,
     Pandn,
@@ -363,10 +469,17 @@ enum class CondCode : uint8_t {
     G = 0xF,
 };
 
+enum class DecodeMode : uint8_t {
+    X86_64 = 0,
+    X86_32 = 1,
+};
+
 enum class OperandKind : uint8_t {
     None = 0,
     Reg,
     Xmm,
+    Mm,
+    St,
     Mem,
     Imm,
 };
@@ -405,6 +518,7 @@ struct DecodedInst {
     bool has_rex = false;
     bool has_vex = false;
     uint8_t vex_l = 0;        // 0 = 128-bit XMM, 1 = 256-bit YMM
+    bool is_32bit = false;    // True when decoded under DecodeMode::X86_32
     bool has_66 = false;
     bool has_f2 = false;
     bool has_f3 = false;
@@ -413,8 +527,14 @@ struct DecodedInst {
     Operand ops[4]{};
 };
 
+// Decodes a single x86 instruction under the requested protected/long mode.
+std::optional<DecodedInst> decode_x86(std::span<const uint8_t> bytes, uint64_t runtime_addr, DecodeMode mode);
+
 // Decodes a single x86_64 instruction in 64-bit mode from bytes starting at runtime_addr.
 std::optional<DecodedInst> decode_x86_64(std::span<const uint8_t> bytes, uint64_t runtime_addr);
+
+// Decodes a single i386 instruction in 32-bit protected mode from bytes starting at runtime_addr.
+std::optional<DecodedInst> decode_x86_32(std::span<const uint8_t> bytes, uint64_t runtime_addr);
 
 // Returns bitmask of RFLAGS bits architecturally defined after executing inst.
 // Architecturally undefined flag bits (e.g., AF after MUL/IMUL/shifts) are excluded.

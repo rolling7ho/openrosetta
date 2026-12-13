@@ -52,7 +52,8 @@ public:
         const MemoryView& mem,
         const ElisionConfig& elision_cfg,
         CompiledUnit& out_unit,
-        size_t max_insts = 512
+        size_t max_insts = 512,
+        DecodeMode mode = DecodeMode::X86_64
     );
 
     // Compiles into a position-independent relocatable artifact suitable for .oroa AOT caching.
@@ -63,7 +64,8 @@ public:
         const MemoryView& mem,
         const ElisionConfig& elision_cfg,
         Tier2CodeArtifact& out_artifact,
-        size_t max_insts = 512
+        size_t max_insts = 512,
+        DecodeMode mode = DecodeMode::X86_64
     );
 
     static void execute(CPUState& state, const CompiledUnit& unit) {

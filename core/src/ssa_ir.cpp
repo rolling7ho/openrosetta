@@ -38,7 +38,15 @@ bool inst_produces_flags(InstOp op) {
     case InstOp::Btr:
     case InstOp::Btc:
     case InstOp::Cmpxchg:
+    case InstOp::Cmpxchg8b:
+    case InstOp::Cmpxchg16b:
     case InstOp::Xadd:
+    case InstOp::Cmps:
+    case InstOp::Scas:
+    case InstOp::Fcomi:
+    case InstOp::Fcomip:
+    case InstOp::Fucomi:
+    case InstOp::Fucomip:
     case InstOp::Comiss:
     case InstOp::Comisd:
     case InstOp::Ucomiss:
@@ -64,8 +72,11 @@ bool inst_consumes_flags(InstOp op) {
     case InstOp::Adc:
     case InstOp::Sbb:
     case InstOp::Cmovcc:
+    case InstOp::Fcmovcc:
     case InstOp::Setcc:
     case InstOp::Jcc:
+    case InstOp::Cmps:
+    case InstOp::Scas:
         return true;
     default:
         return false;
@@ -87,6 +98,12 @@ bool inst_clobbers_all_arith_flags(InstOp op) {
     case InstOp::Popcnt:
     case InstOp::Cmpxchg:
     case InstOp::Xadd:
+    case InstOp::Cmps:
+    case InstOp::Scas:
+    case InstOp::Fcomi:
+    case InstOp::Fcomip:
+    case InstOp::Fucomi:
+    case InstOp::Fucomip:
     case InstOp::Comiss:
     case InstOp::Comisd:
     case InstOp::Ucomiss:
@@ -137,12 +154,32 @@ bool has_memory_read(const DecodedInst& inst) {
     case InstOp::Xchg:
     case InstOp::Xadd:
     case InstOp::Cmpxchg:
+    case InstOp::Cmpxchg8b:
+    case InstOp::Cmpxchg16b:
     case InstOp::Bt:
     case InstOp::Bts:
     case InstOp::Btr:
     case InstOp::Btc:
         return (inst.op_count >= 1 && inst.ops[0].kind == OperandKind::Mem) ||
                (inst.op_count >= 2 && inst.ops[1].kind == OperandKind::Mem);
+    case InstOp::Fld:
+    case InstOp::Fild:
+    case InstOp::Fadd:
+    case InstOp::Fsub:
+    case InstOp::Fsubr:
+    case InstOp::Fmul:
+    case InstOp::Fdiv:
+    case InstOp::Fdivr:
+    case InstOp::Fiadd:
+    case InstOp::Fisub:
+    case InstOp::Fisubr:
+    case InstOp::Fimul:
+    case InstOp::Fidiv:
+    case InstOp::Fidivr:
+    case InstOp::Fcom:
+    case InstOp::Fcomp:
+    case InstOp::Fldcw:
+        return inst.op_count >= 1 && inst.ops[0].kind == OperandKind::Mem;
     case InstOp::Not:
     case InstOp::Neg:
     case InstOp::Inc:
@@ -164,9 +201,13 @@ bool has_memory_read(const DecodedInst& inst) {
     case InstOp::Call:
         return inst.op_count >= 1 && inst.ops[0].kind == OperandKind::Mem;
     case InstOp::Pop:
+    case InstOp::Popad:
     case InstOp::Ret:
     case InstOp::Leave:
     case InstOp::Movs:
+    case InstOp::Cmps:
+    case InstOp::Scas:
+    case InstOp::Lods:
         return true;
     default:
         for (uint8_t i = 1; i < inst.op_count; ++i) {
@@ -199,11 +240,14 @@ bool has_memory_write(const DecodedInst& inst) {
     case InstOp::Xchg:
     case InstOp::Xadd:
     case InstOp::Cmpxchg:
+    case InstOp::Cmpxchg8b:
+    case InstOp::Cmpxchg16b:
     case InstOp::Bts:
     case InstOp::Btr:
     case InstOp::Btc:
         return inst.op_count >= 1 && inst.ops[0].kind == OperandKind::Mem;
     case InstOp::Push:
+    case InstOp::Pushad:
     case InstOp::Call:
     case InstOp::Movs:
     case InstOp::Stos:
@@ -290,7 +334,8 @@ void run_static_tso_elision(IRBlock& block, const ElisionConfig& cfg) {
             continue;
         }
 
-        const bool is_lock = node.inst.has_lock || node.inst.op == InstOp::Xchg;
+        const bool is_lock = node.inst.has_lock || node.inst.op == InstOp::Xchg ||
+                             node.inst.op == InstOp::Cmpxchg8b || node.inst.op == InstOp::Cmpxchg16b;
         node.load_order = is_lock ? MemOrder::SeqCst : (rd ? MemOrder::AcquireRCpc : MemOrder::Relaxed);
         node.store_order = is_lock ? MemOrder::SeqCst : (wr ? MemOrder::Release : MemOrder::Relaxed);
 
@@ -348,6 +393,7 @@ void run_static_tso_elision(IRBlock& block, const ElisionConfig& cfg) {
             }
         } else if (cfg.elide_local_stack &&
                    (node.inst.op == InstOp::Push || node.inst.op == InstOp::Pop ||
+                    node.inst.op == InstOp::Pushad || node.inst.op == InstOp::Popad ||
                     node.inst.op == InstOp::Call || node.inst.op == InstOp::Ret ||
                     node.inst.op == InstOp::Leave)) {
             if (rd) node.load_order = MemOrder::LocalStack;

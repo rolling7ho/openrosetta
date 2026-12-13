@@ -137,6 +137,51 @@ if(NOT OPENROSETTA_ASAN)
     add_test(NAME test_avx2_fma_sse42 COMMAND test_avx2_fma_sse42)
 endif()
 
+# 4b. Phase 2B x86_64 Rosetta 2 hardware oracle binary (AES-NI, PCLMULQDQ, SHA-NI, x87, MMX, CMPXCHG8B/16B, REP strings)
+set(ORACLE_P2B_X86_BIN "${CMAKE_CURRENT_BINARY_DIR}/oracle_p2b_x86_64_runner")
+add_custom_command(
+    OUTPUT ${ORACLE_P2B_X86_BIN}
+    COMMAND /usr/bin/clang -arch x86_64 -O2 -Wall -Wextra -Werror
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_p2b_x86_64_runner.c
+            -o ${ORACLE_P2B_X86_BIN}
+    COMMAND codesign -f -s - ${ORACLE_P2B_X86_BIN}
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_p2b_x86_64_runner.c
+    COMMENT "Building ad-hoc signed Phase 2B x86_64 oracle runner"
+)
+add_custom_target(oracle_p2b_x86_64_runner_target ALL DEPENDS ${ORACLE_P2B_X86_BIN})
+
+add_executable(test_differential_oracle_p2b tests/test_differential_oracle_p2b.cpp)
+target_link_libraries(test_differential_oracle_p2b PRIVATE openrosetta_core)
+target_compile_options(test_differential_oracle_p2b PRIVATE -Wall -Wextra -Werror)
+add_dependencies(test_differential_oracle_p2b oracle_p2b_x86_64_runner_target)
+
+if(OPENROSETTA_ASAN)
+    add_test(
+        NAME test_differential_oracle_p2b_tier0
+        COMMAND test_differential_oracle_p2b --tier0-only --runner ${ORACLE_P2B_X86_BIN}
+                --golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/x86_64_oracle_p2b_v1.bin
+    )
+else()
+    add_custom_command(TARGET test_differential_oracle_p2b POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_differential_oracle_p2b>
+    )
+    add_test(
+        NAME test_differential_oracle_p2b
+        COMMAND test_differential_oracle_p2b --runner ${ORACLE_P2B_X86_BIN}
+                --golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/goldens/x86_64_oracle_p2b_v1.bin
+    )
+endif()
+
+if(NOT OPENROSETTA_ASAN)
+    add_executable(test_isa_p2b tests/test_isa_p2b.cpp)
+    target_link_libraries(test_isa_p2b PRIVATE openrosetta_core)
+    target_compile_options(test_isa_p2b PRIVATE -Wall -Wextra -Werror)
+    add_custom_command(TARGET test_isa_p2b POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_isa_p2b>
+    )
+    add_test(NAME test_isa_p2b COMMAND test_isa_p2b)
+endif()
+
 # 5. Thin native .app host bundle + Mach-O policy / C++ catch_bridge unwind tests
 set(HOST_APP_DIR "${CMAKE_CURRENT_BINARY_DIR}/OpenRosettaHost.app")
 file(MAKE_DIRECTORY "${HOST_APP_DIR}/Contents/MacOS")

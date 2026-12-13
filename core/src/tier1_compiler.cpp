@@ -119,7 +119,7 @@ void emit_compute_ea(Arm64Emitter& e, const DecodedInst& inst, const MemOperand&
         }
         emit_add_signed_imm(e, true, out_ea, out_ea, m.disp, tmp1);
     }
-    if (m.addr_size == 4) {
+    if (m.addr_size == 4 || inst.is_32bit) {
         e.mov_reg(false, out_ea, out_ea);
     }
     if (m.seg == SegOverride::FS) {
@@ -128,6 +128,16 @@ void emit_compute_ea(Arm64Emitter& e, const DecodedInst& inst, const MemOperand&
     } else if (m.seg == SegOverride::GS) {
         e.ldr_uoff(8, tmp1, kCpu, static_cast<uint32_t>(kOffsetGsBase));
         e.add_reg(true, out_ea, out_ea, tmp1);
+    }
+}
+
+bool is_elided_order(MemOrder ord) {
+    return ord == MemOrder::Relaxed || ord == MemOrder::LocalStack || ord == MemOrder::ConstReadOnly;
+}
+
+void emit_host_ea_after_compute(Arm64Emitter& e, const DecodedInst& inst, const MemOperand& m, A64Reg ea) {
+    if (inst.is_32bit && m.seg == SegOverride::None) {
+        e.add_reg_uxtw(ea, A64Reg::X26, ea);
     }
 }
 
@@ -180,7 +190,7 @@ void emit_mem_store(Arm64Emitter& e, uint8_t size_bytes, MemOrder order, A64Reg 
 // Rewrites special 0x7ffe0000 / 0x7fffffe00000 addresses to host struct pointers when configured
 void emit_effective_read_ea(Arm64Emitter& e, const IRNode& node, const MemOperand& m,
                             A64Reg out_ea, A64Reg tmp1, A64Reg tmp2) {
-    if (node.rewrites_kuser || node.rewrites_commpage) {
+    if (!node.inst.is_32bit && (node.rewrites_kuser || node.rewrites_commpage)) {
         const uint32_t ptr_off = node.rewrites_kuser
                                      ? static_cast<uint32_t>(kOffsetHostKuser)
                                      : static_cast<uint32_t>(kOffsetHostCommpage);
@@ -341,19 +351,21 @@ bool Tier1Compiler::compile_region(
     const MemoryView& mem,
     const ElisionConfig& elision_cfg,
     CompiledUnit& out_unit,
-    size_t max_insts) {
+    size_t max_insts,
+    DecodeMode mode) {
     std::vector<DecodedInst> decoded;
     decoded.reserve(32);
 
-    uint64_t cursor = entry_rip;
+    const bool is_32bit = (mode == DecodeMode::X86_32);
+    uint64_t cursor = is_32bit ? (entry_rip & 0xFFFFFFFFULL) : entry_rip;
     while (decoded.size() < max_insts) {
         uint8_t buf[15]{};
         size_t len = 0;
         if (!mem.fetch_code(cursor, buf, sizeof(buf), len)) break;
-        auto inst = decode_x86_64(std::span<const uint8_t>(buf, len), cursor);
+        auto inst = decode_x86(std::span<const uint8_t>(buf, len), cursor, mode);
         if (!inst) break;
         decoded.push_back(*inst);
-        cursor += inst->length;
+        cursor = is_32bit ? ((cursor + inst->length) & 0xFFFFFFFFULL) : (cursor + inst->length);
         if (inst->op == InstOp::Int3 || inst->op == InstOp::Ud2 || inst->op == InstOp::Syscall) {
             break;
         }
@@ -363,7 +375,9 @@ bool Tier1Compiler::compile_region(
             for (const auto& d : decoded) {
                 if ((d.op == InstOp::Jmp || d.op == InstOp::Jcc || d.op == InstOp::Call) &&
                     d.ops[0].kind == OperandKind::Imm) {
-                    const uint64_t tgt = d.address + d.length + static_cast<uint64_t>(d.ops[0].imm);
+                    const uint64_t tgt = is_32bit
+                                             ? ((d.address + d.length + static_cast<uint64_t>(d.ops[0].imm)) & 0xFFFFFFFFULL)
+                                             : (d.address + d.length + static_cast<uint64_t>(d.ops[0].imm));
                     if (tgt >= cursor) {
                         forward_ref = true;
                         break;
@@ -390,17 +404,22 @@ bool Tier1Compiler::compile_region(
     std::vector<uint64_t> call_return_rips;
     for (const auto& n : block.nodes) {
         if (n.inst.op == InstOp::Call) {
-            const uint64_t ret_rip = n.inst.address + n.inst.length;
+            const uint64_t ret_rip = is_32bit
+                                         ? ((n.inst.address + n.inst.length) & 0xFFFFFFFFULL)
+                                         : (n.inst.address + n.inst.length);
             if (addr_to_idx.contains(ret_rip)) call_return_rips.push_back(ret_rip);
         }
     }
 
     Arm64Emitter e;
+    if (is_32bit) {
+        e.ldr_uoff(8, A64Reg::X26, kCpu, static_cast<uint32_t>(kOffsetG32Base));
+    }
 
     // Region entry dispatcher: match CPUState::rip if non-entry restart is needed (entry_rip fast-paths straight to node 0)
     Label skip_dispatch;
     e.ldr_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
-    e.mov_imm64(kScratch1, entry_rip);
+    e.mov_imm64(kScratch1, is_32bit ? (entry_rip & 0xFFFFFFFFULL) : entry_rip);
     e.cmp_reg(true, kScratch0, kScratch1);
     e.b_cond(A64Cond::EQ, inst_labels[0]);
     for (size_t i = 1; i < block.nodes.size(); ++i) {
@@ -415,7 +434,9 @@ bool Tier1Compiler::compile_region(
         const IRNode& node = block.nodes[idx];
         const DecodedInst& inst = node.inst;
         const uint8_t w = inst.op_size;
-        const uint64_t next_rip = inst.address + inst.length;
+        const uint64_t next_rip = inst.is_32bit
+                                      ? ((inst.address + inst.length) & 0xFFFFFFFFULL)
+                                      : (inst.address + inst.length);
         e.bind(inst_labels[idx]);
 
         auto load_op = [&](const Operand& op, A64Reg dst, A64Reg ea_save, bool& has_ea) {
@@ -427,7 +448,13 @@ bool Tier1Compiler::compile_region(
                 emit_load_gpr(e, dst, op.reg, op.width_bytes, op.high_byte);
             } else if (op.kind == OperandKind::Mem) {
                 emit_effective_read_ea(e, node, op.mem, ea_save, kScratch4, kScratch5);
-                emit_mem_load(e, op.width_bytes, node.load_order, dst, ea_save);
+                if (inst.is_32bit && op.mem.seg == SegOverride::None && is_elided_order(node.load_order)) {
+                    e.ldr_uxtw(op.width_bytes, dst, A64Reg::X26, ea_save);
+                    emit_host_ea_after_compute(e, inst, op.mem, ea_save);
+                } else {
+                    emit_host_ea_after_compute(e, inst, op.mem, ea_save);
+                    emit_mem_load(e, op.width_bytes, node.load_order, dst, ea_save);
+                }
                 has_ea = true;
             }
         };
@@ -438,6 +465,11 @@ bool Tier1Compiler::compile_region(
             } else if (op.kind == OperandKind::Mem) {
                 if (!has_ea) {
                     emit_compute_ea(e, inst, op.mem, cached_ea, kScratch4, kScratch5);
+                    if (inst.is_32bit && op.mem.seg == SegOverride::None && is_elided_order(node.store_order)) {
+                        e.str_uxtw(op.width_bytes, src, A64Reg::X26, cached_ea);
+                        return;
+                    }
+                    emit_host_ea_after_compute(e, inst, op.mem, cached_ea);
                 }
                 emit_mem_store(e, op.width_bytes, node.store_order, src, cached_ea);
             }
@@ -525,18 +557,68 @@ bool Tier1Compiler::compile_region(
                 load_op(inst.ops[0], kScratch0, kScratch2, dummy);
             }
             e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-            e.sub_imm(true, kScratch1, kScratch1, w);
+            e.sub_imm(!inst.is_32bit, kScratch1, kScratch1, w);
             e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-            emit_mem_store(e, w, node.store_order, kScratch0, kScratch1);
+            if (inst.is_32bit) {
+                if (is_elided_order(node.store_order)) e.str_uxtw(w, kScratch0, A64Reg::X26, kScratch1);
+                else {
+                    e.add_reg_uxtw(kScratch1, A64Reg::X26, kScratch1);
+                    emit_mem_store(e, w, node.store_order, kScratch0, kScratch1);
+                }
+            } else {
+                emit_mem_store(e, w, node.store_order, kScratch0, kScratch1);
+            }
             break;
         }
 
         case InstOp::Pop: {
             e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-            emit_mem_load(e, w, node.load_order, kScratch0, kScratch1);
-            e.add_imm(true, kScratch1, kScratch1, w);
-            e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+            if (inst.is_32bit) {
+                e.add_imm(false, kScratch2, kScratch1, w);
+                e.str_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+                if (is_elided_order(node.load_order)) e.ldr_uxtw(w, kScratch0, A64Reg::X26, kScratch1);
+                else {
+                    e.add_reg_uxtw(kScratch1, A64Reg::X26, kScratch1);
+                    emit_mem_load(e, w, node.load_order, kScratch0, kScratch1);
+                }
+            } else {
+                emit_mem_load(e, w, node.load_order, kScratch0, kScratch1);
+                e.add_imm(true, kScratch1, kScratch1, w);
+                e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+            }
             store_op(inst.ops[0], kScratch0, kScratch2, false);
+            break;
+        }
+
+        case InstOp::Pushad: {
+            e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+            e.mov_reg(false, kScratch2, kScratch1);  // orig ESP
+            static constexpr uint8_t kPushOrder[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+            for (uint8_t i = 0; i < 8u; ++i) {
+                const uint8_t r = kPushOrder[i];
+                if (r == 4u) e.mov_reg(false, kScratch0, kScratch2);
+                else emit_load_gpr(e, kScratch0, r, w, false);
+                e.sub_imm(false, kScratch1, kScratch1, w);
+                e.str_uxtw(w, kScratch0, A64Reg::X26, kScratch1);
+            }
+            if (!is_elided_order(node.store_order)) e.dmb(A64DmbOpt::ISH);
+            e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+            break;
+        }
+
+        case InstOp::Popad: {
+            e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
+            static constexpr uint8_t kPopOrder[8] = {7, 6, 5, 255, 3, 2, 1, 0};
+            for (uint8_t i = 0; i < 8u; ++i) {
+                const uint8_t r = kPopOrder[i];
+                if (r != 255u) {
+                    e.ldr_uxtw(w, kScratch0, A64Reg::X26, kScratch1);
+                    emit_store_gpr(e, kScratch0, r, w, false, kScratch4);
+                }
+                e.add_imm(false, kScratch1, kScratch1, w);
+            }
+            if (!is_elided_order(node.load_order)) e.dmb(A64DmbOpt::ISHLD);
+            e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
             break;
         }
 
@@ -576,6 +658,7 @@ bool Tier1Compiler::compile_region(
             if (inst.has_lock && inst.ops[0].kind == OperandKind::Mem &&
                 (inst.op == InstOp::Add || inst.op == InstOp::Sub)) {
                 emit_compute_ea(e, inst, inst.ops[0].mem, kScratch2, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch2);
                 if (inst.ops[1].kind == OperandKind::Imm) {
                     const uint64_t sext = static_cast<uint64_t>(sign_extend_imm(inst.ops[1].imm, inst.ops[1].width_bytes)) & width_mask_u64(w);
                     e.mov_imm64(kScratch1, sext);
@@ -1200,10 +1283,91 @@ bool Tier1Compiler::compile_region(
             break;
         }
 
+        case InstOp::Bt:
+        case InstOp::Bts:
+        case InstOp::Btr:
+        case InstOp::Btc: {
+            const uint8_t bits = static_cast<uint8_t>(w * 8u);
+            if (inst.ops[0].kind == OperandKind::Reg) {
+                bool d = false;
+                load_op(inst.ops[0], kScratch0, kScratch2, d);
+                if (inst.ops[1].kind == OperandKind::Imm) {
+                    const uint8_t bidx = static_cast<uint8_t>(inst.ops[1].imm) & (bits - 1u);
+                    e.mov_imm64(kScratch1, 1ULL << bidx);
+                } else {
+                    load_op(inst.ops[1], kScratch1, kScratch3, d);
+                    e.movz(true, kScratch4, static_cast<uint16_t>(bits - 1u));
+                    e.and_reg(true, kScratch1, kScratch1, kScratch4);
+                    e.movz(true, kScratch4, 1);
+                    e.lslv(true, kScratch1, kScratch4, kScratch1);
+                }
+                e.and_reg(true, kScratch4, kScratch0, kScratch1);
+                e.cmp_imm(true, kScratch4, 0);
+                e.cset(true, kScratch6, A64Cond::NE);
+                if (inst.op != InstOp::Bt) {
+                    if (inst.op == InstOp::Bts) e.orr_reg(true, kScratch0, kScratch0, kScratch1);
+                    else if (inst.op == InstOp::Btr) {
+                        e.mvn_reg(true, kScratch4, kScratch1);
+                        e.and_reg(true, kScratch0, kScratch0, kScratch4);
+                    } else {
+                        e.eor_reg(true, kScratch0, kScratch0, kScratch1);
+                    }
+                    store_op(inst.ops[0], kScratch0, kScratch2, false);
+                }
+                if (node.flags_live) {
+                    e.ldr_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+                    e.bfi(true, kScratch5, kScratch6, 0, 1);
+                    e.str_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+                }
+            } else {
+                emit_compute_ea(e, inst, inst.ops[0].mem, kScratch2, kScratch4, kScratch5);
+                if (inst.ops[1].kind == OperandKind::Imm) {
+                    const uint8_t bidx = static_cast<uint8_t>(inst.ops[1].imm) & (bits - 1u);
+                    const uint32_t byte_off = bidx >> 3u;
+                    if (byte_off != 0u) e.add_imm(true, kScratch2, kScratch2, static_cast<uint16_t>(byte_off));
+                    e.movz(true, kScratch1, static_cast<uint16_t>(1u << (bidx & 7u)));
+                } else {
+                    bool d = false;
+                    load_op(inst.ops[1], kScratch3, kScratch4, d);
+                    emit_sign_extend_reg(e, true, kScratch3, kScratch3, w);
+                    e.movz(true, kScratch4, 3);
+                    e.asrv(true, kScratch4, kScratch3, kScratch4);  // signed byte offset = sbit >> 3
+                    e.add_reg(true, kScratch2, kScratch2, kScratch4);
+                    e.movz(true, kScratch4, 7);
+                    e.and_reg(true, kScratch3, kScratch3, kScratch4);
+                    e.movz(true, kScratch4, 1);
+                    e.lslv(true, kScratch1, kScratch4, kScratch3);
+                }
+                if (inst.is_32bit && inst.ops[0].mem.seg == SegOverride::None) {
+                    e.mov_reg(false, kScratch2, kScratch2);
+                    e.add_reg_uxtw(kScratch2, A64Reg::X26, kScratch2);
+                }
+                if (inst.op == InstOp::Bt) {
+                    emit_mem_load(e, 1, node.load_order, kScratch0, kScratch2);
+                } else if (inst.op == InstOp::Bts) {
+                    e.ldsetal(1, kScratch1, kScratch0, kScratch2);
+                } else if (inst.op == InstOp::Btr) {
+                    e.ldclral(1, kScratch1, kScratch0, kScratch2);
+                } else {
+                    e.ldeoral(1, kScratch1, kScratch0, kScratch2);
+                }
+                if (node.flags_live) {
+                    e.and_reg(true, kScratch4, kScratch0, kScratch1);
+                    e.cmp_imm(true, kScratch4, 0);
+                    e.cset(true, kScratch6, A64Cond::NE);
+                    e.ldr_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+                    e.bfi(true, kScratch5, kScratch6, 0, 1);
+                    e.str_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+                }
+            }
+            break;
+        }
+
         case InstOp::Xchg: {
             bool dummy = false;
             if (inst.ops[0].kind == OperandKind::Mem) {
                 emit_compute_ea(e, inst, inst.ops[0].mem, kScratch2, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch2);
                 load_op(inst.ops[1], kScratch1, kScratch4, dummy);
                 e.swpal(w, kScratch1, kScratch0, kScratch2);
                 store_op(inst.ops[1], kScratch0, kScratch4, false);
@@ -1221,6 +1385,7 @@ bool Tier1Compiler::compile_region(
             load_op(inst.ops[1], kScratch1, kScratch3, has_ea);
             if (inst.has_lock && inst.ops[0].kind == OperandKind::Mem) {
                 emit_compute_ea(e, inst, inst.ops[0].mem, kScratch2, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch2);
                 e.ldaddal(w, kScratch1, kScratch0, kScratch2);
                 store_op(inst.ops[1], kScratch0, kScratch4, false);
                 if (node.flags_live) {
@@ -1280,6 +1445,7 @@ bool Tier1Compiler::compile_region(
             load_op(inst.ops[1], kScratch1, kScratch3, dummy);
             if (inst.ops[0].kind == OperandKind::Mem) {
                 emit_compute_ea(e, inst, inst.ops[0].mem, kScratch2, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch2);
                 e.mov_reg(true, kScratch4, kScratch0);  // Save expected copy
                 e.casal(w, kScratch4, kScratch1, kScratch2);  // kScratch4 <- old mem value
                 // Mask kScratch4 to width w
@@ -1350,9 +1516,73 @@ bool Tier1Compiler::compile_region(
             break;
         }
 
+        case InstOp::Cmpxchg8b: {
+            emit_compute_ea(e, inst, inst.ops[0].mem, kScratch0, kScratch4, kScratch5);
+            emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch0);
+            emit_load_gpr(e, kScratch1, static_cast<uint8_t>(X86Reg::RAX), 4, false);
+            emit_load_gpr(e, kScratch4, static_cast<uint8_t>(X86Reg::RDX), 4, false);
+            e.bfi(true, kScratch1, kScratch4, 32, 32);  // expected
+            emit_load_gpr(e, kScratch2, static_cast<uint8_t>(X86Reg::RBX), 4, false);
+            emit_load_gpr(e, kScratch4, static_cast<uint8_t>(X86Reg::RCX), 4, false);
+            e.bfi(true, kScratch2, kScratch4, 32, 32);  // desired
+            e.mov_reg(true, kScratch3, kScratch1);      // saved expected
+            e.casal(8, kScratch1, kScratch2, kScratch0);
+            Label eq8b, done8b;
+            e.cmp_reg(true, kScratch1, kScratch3);
+            e.b_cond(A64Cond::EQ, eq8b);
+            emit_store_gpr(e, kScratch1, static_cast<uint8_t>(X86Reg::RAX), 4, false, kScratch4);
+            e.movz(true, kScratch4, 32);
+            e.lsrv(true, kScratch1, kScratch1, kScratch4);
+            emit_store_gpr(e, kScratch1, static_cast<uint8_t>(X86Reg::RDX), 4, false, kScratch4);
+            e.movz(true, kScratch6, 0);
+            e.b(done8b);
+            e.bind(eq8b);
+            e.movz(true, kScratch6, 1);
+            e.bind(done8b);
+            if (node.flags_live) {
+                e.ldr_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+                e.bfi(true, kScratch5, kScratch6, 6, 1);
+                e.str_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+            }
+            break;
+        }
+
+        case InstOp::Cmpxchg16b: {
+            // Even pair X10:X11 (expected RAX:RDX), X12:X13 (desired RBX:RCX), X8 (EA)
+            emit_compute_ea(e, inst, inst.ops[0].mem, kScratch0, kScratch4, kScratch5);
+            emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch0);
+            emit_load_gpr(e, A64Reg::X10, static_cast<uint8_t>(X86Reg::RAX), 8, false);
+            emit_load_gpr(e, A64Reg::X11, static_cast<uint8_t>(X86Reg::RDX), 8, false);
+            emit_load_gpr(e, A64Reg::X12, static_cast<uint8_t>(X86Reg::RBX), 8, false);
+            emit_load_gpr(e, A64Reg::X13, static_cast<uint8_t>(X86Reg::RCX), 8, false);
+            e.mov_reg(true, kScratch6, A64Reg::X10);
+            e.mov_reg(true, kScratch7, A64Reg::X11);
+            e.caspal(A64Reg::X10, A64Reg::X12, kScratch0);
+            e.eor_reg(true, kScratch1, A64Reg::X10, kScratch6);
+            e.eor_reg(true, kScratch6, A64Reg::X11, kScratch7);
+            e.orr_reg(true, kScratch1, kScratch1, kScratch6);
+            Label eq16b, done16b;
+            e.cbz(true, kScratch1, eq16b);
+            emit_store_gpr(e, A64Reg::X10, static_cast<uint8_t>(X86Reg::RAX), 8, false, kScratch4);
+            emit_store_gpr(e, A64Reg::X11, static_cast<uint8_t>(X86Reg::RDX), 8, false, kScratch4);
+            e.movz(true, kScratch6, 0);
+            e.b(done16b);
+            e.bind(eq16b);
+            e.movz(true, kScratch6, 1);
+            e.bind(done16b);
+            if (node.flags_live) {
+                e.ldr_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+                e.bfi(true, kScratch5, kScratch6, 6, 1);
+                e.str_uoff(8, kScratch5, kCpu, static_cast<uint32_t>(kOffsetRflags));
+            }
+            break;
+        }
+
         case InstOp::Jmp: {
             if (inst.ops[0].kind == OperandKind::Imm) {
-                const uint64_t tgt = next_rip + static_cast<uint64_t>(inst.ops[0].imm);
+                const uint64_t tgt = inst.is_32bit
+                                         ? ((next_rip + static_cast<uint64_t>(inst.ops[0].imm)) & 0xFFFFFFFFULL)
+                                         : (next_rip + static_cast<uint64_t>(inst.ops[0].imm));
                 auto it = addr_to_idx.find(tgt);
                 if (it != addr_to_idx.end()) {
                     e.b(inst_labels[it->second]);
@@ -1362,6 +1592,7 @@ bool Tier1Compiler::compile_region(
             } else {
                 bool d = false;
                 load_op(inst.ops[0], kScratch0, kScratch2, d);
+                if (inst.is_32bit) e.mov_reg(false, kScratch0, kScratch0);
                 e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
                 e.movz(false, kScratch2, static_cast<uint16_t>(ExitReason::None));
                 e.str_uoff(4, kScratch2, kCpu, static_cast<uint32_t>(kOffsetExitReason));
@@ -1371,7 +1602,9 @@ bool Tier1Compiler::compile_region(
         }
 
         case InstOp::Jcc: {
-            const uint64_t tgt = next_rip + static_cast<uint64_t>(inst.ops[0].imm);
+            const uint64_t tgt = inst.is_32bit
+                                     ? ((next_rip + static_cast<uint64_t>(inst.ops[0].imm)) & 0xFFFFFFFFULL)
+                                     : (next_rip + static_cast<uint64_t>(inst.ops[0].imm));
             emit_eval_cc_to_reg(e, inst.cc, kScratch0, kScratch5, kScratch4, kScratch6);
             auto it = addr_to_idx.find(tgt);
             if (it != addr_to_idx.end()) {
@@ -1386,13 +1619,24 @@ bool Tier1Compiler::compile_region(
         }
 
         case InstOp::Call: {
+            const uint8_t ptr_w = inst.is_32bit ? 4 : 8;
             if (inst.ops[0].kind == OperandKind::Imm) {
                 e.mov_imm64(kScratch1, next_rip);
                 e.ldr_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-                e.sub_imm(true, kScratch2, kScratch2, 8);
+                e.sub_imm(!inst.is_32bit, kScratch2, kScratch2, ptr_w);
                 e.str_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-                emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
-                const uint64_t tgt = next_rip + static_cast<uint64_t>(inst.ops[0].imm);
+                if (inst.is_32bit) {
+                    if (is_elided_order(node.store_order)) e.str_uxtw(4, kScratch1, A64Reg::X26, kScratch2);
+                    else {
+                        e.add_reg_uxtw(kScratch2, A64Reg::X26, kScratch2);
+                        emit_mem_store(e, 4, node.store_order, kScratch1, kScratch2);
+                    }
+                } else {
+                    emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
+                }
+                const uint64_t tgt = inst.is_32bit
+                                         ? ((next_rip + static_cast<uint64_t>(inst.ops[0].imm)) & 0xFFFFFFFFULL)
+                                         : (next_rip + static_cast<uint64_t>(inst.ops[0].imm));
                 auto it = addr_to_idx.find(tgt);
                 if (it != addr_to_idx.end()) {
                     e.b(inst_labels[it->second]);
@@ -1400,14 +1644,23 @@ bool Tier1Compiler::compile_region(
                     emit_exit_with_rip(e, tgt, ExitReason::None, kScratch0);
                 }
             } else {
-                // Evaluate r/m64 target BEFORE decrementing RSP (call *0xc0(%rsp) / call *(%rsp) reads pre-call RSP)
+                // Evaluate target BEFORE decrementing RSP/ESP
                 bool d = false;
                 load_op(inst.ops[0], kScratch0, kScratch2, d);
+                if (inst.is_32bit) e.mov_reg(false, kScratch0, kScratch0);
                 e.mov_imm64(kScratch1, next_rip);
                 e.ldr_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-                e.sub_imm(true, kScratch2, kScratch2, 8);
+                e.sub_imm(!inst.is_32bit, kScratch2, kScratch2, ptr_w);
                 e.str_uoff(8, kScratch2, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-                emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
+                if (inst.is_32bit) {
+                    if (is_elided_order(node.store_order)) e.str_uxtw(4, kScratch1, A64Reg::X26, kScratch2);
+                    else {
+                        e.add_reg_uxtw(kScratch2, A64Reg::X26, kScratch2);
+                        emit_mem_store(e, 4, node.store_order, kScratch1, kScratch2);
+                    }
+                } else {
+                    emit_mem_store(e, 8, node.store_order, kScratch1, kScratch2);
+                }
                 e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetRip));
                 e.movz(false, kScratch2, static_cast<uint16_t>(ExitReason::None));
                 e.str_uoff(4, kScratch2, kCpu, static_cast<uint32_t>(kOffsetExitReason));
@@ -1417,10 +1670,21 @@ bool Tier1Compiler::compile_region(
         }
 
         case InstOp::Ret: {
+            const uint8_t ptr_w = inst.is_32bit ? 4 : 8;
             e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
-            emit_mem_load(e, 8, node.load_order, kScratch0, kScratch1);
             const uint64_t extra = (inst.op_count == 1) ? static_cast<uint64_t>(inst.ops[0].imm) : 0ULL;
-            emit_add_signed_imm(e, true, kScratch1, kScratch1, static_cast<int64_t>(8u + extra), kScratch4);
+            if (inst.is_32bit) {
+                if (is_elided_order(node.load_order)) {
+                    e.ldr_uxtw(4, kScratch0, A64Reg::X26, kScratch1);
+                } else {
+                    e.add_reg_uxtw(kScratch2, A64Reg::X26, kScratch1);
+                    emit_mem_load(e, 4, node.load_order, kScratch0, kScratch2);
+                }
+                emit_add_signed_imm(e, false, kScratch1, kScratch1, static_cast<int64_t>(ptr_w + extra), kScratch4);
+            } else {
+                emit_mem_load(e, 8, node.load_order, kScratch0, kScratch1);
+                emit_add_signed_imm(e, true, kScratch1, kScratch1, static_cast<int64_t>(ptr_w + extra), kScratch4);
+            }
             e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
             for (uint64_t ret_rip : call_return_rips) {
                 auto it = addr_to_idx.find(ret_rip);
@@ -1438,9 +1702,20 @@ bool Tier1Compiler::compile_region(
         }
 
         case InstOp::Leave: {
+            const uint8_t ptr_w = inst.is_32bit ? 4 : 8;
             e.ldr_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RBP) * 8u));
-            emit_mem_load(e, 8, node.load_order, kScratch0, kScratch1);
-            e.add_imm(true, kScratch1, kScratch1, 8);
+            if (inst.is_32bit) {
+                if (is_elided_order(node.load_order)) {
+                    e.ldr_uxtw(ptr_w, kScratch0, A64Reg::X26, kScratch1);
+                } else {
+                    e.add_reg_uxtw(kScratch2, A64Reg::X26, kScratch1);
+                    emit_mem_load(e, ptr_w, node.load_order, kScratch0, kScratch2);
+                }
+                e.add_imm(false, kScratch1, kScratch1, ptr_w);
+            } else {
+                emit_mem_load(e, 8, node.load_order, kScratch0, kScratch1);
+                e.add_imm(true, kScratch1, kScratch1, 8);
+            }
             e.str_uoff(8, kScratch0, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RBP) * 8u));
             e.str_uoff(8, kScratch1, kCpu, static_cast<uint32_t>(kOffsetGpr + static_cast<uint8_t>(X86Reg::RSP) * 8u));
             break;
@@ -1499,6 +1774,7 @@ bool Tier1Compiler::compile_region(
             } else if (inst.ops[0].kind == OperandKind::Xmm && inst.ops[1].kind == OperandKind::Mem) {
                 const uint32_t vd = inst.ops[0].reg & 15u;
                 emit_effective_read_ea(e, node, inst.ops[1].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[1].mem, kScratch0);
                 e.ldr_q_uoff(16, kScratch0, 0);
                 if (is256) e.ldr_q_uoff(17, kScratch0, 16);
                 if (need_load_dmb) e.dmb(A64DmbOpt::ISHLD);
@@ -1514,6 +1790,7 @@ bool Tier1Compiler::compile_region(
                 e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u));
                 if (is256) e.ldr_q_uoff(17, kCpu, static_cast<uint32_t>(kOffsetYmm + vm * 32u + 16u));
                 emit_compute_ea(e, inst, inst.ops[0].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[0].mem, kScratch0);
                 if (need_store_dmb) e.dmb(A64DmbOpt::ISH);
                 e.str_q_uoff(16, kScratch0, 0);
                 if (is256) e.str_q_uoff(17, kScratch0, 16);
@@ -1543,6 +1820,7 @@ bool Tier1Compiler::compile_region(
             const bool op2_mem = (inst.ops[2].kind == OperandKind::Mem);
             if (op2_mem) {
                 emit_effective_read_ea(e, node, inst.ops[2].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[2].mem, kScratch0);
                 e.ldr_q_uoff(18, kScratch0, 0);
                 if (is256) e.ldr_q_uoff(19, kScratch0, 16);
                 if (need_load_dmb) e.dmb(A64DmbOpt::ISHLD);
@@ -1597,6 +1875,7 @@ bool Tier1Compiler::compile_region(
             const bool op2_mem = (inst.ops[2].kind == OperandKind::Mem);
             if (op2_mem) {
                 emit_effective_read_ea(e, node, inst.ops[2].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[2].mem, kScratch0);
                 e.ldr_q_uoff(20, kScratch0, 0);
                 if (is256) e.ldr_q_uoff(21, kScratch0, 16);
                 if (need_load_dmb) e.dmb(A64DmbOpt::ISHLD);
@@ -1638,6 +1917,139 @@ bool Tier1Compiler::compile_region(
             break;
         }
 
+        // --- ARMv8 Hardware Crypto Lowering (AES-NI, PCLMULQDQ, SHA-256) ---
+        case InstOp::Aesenc:
+        case InstOp::Aesenclast:
+        case InstOp::Aesdec:
+        case InstOp::Aesdeclast:
+        case InstOp::Aesimc: {
+            const uint32_t vd = inst.ops[0].reg & 15u;
+            const bool is_enc = (inst.op == InstOp::Aesenc || inst.op == InstOp::Aesenclast);
+            const bool is_last = (inst.op == InstOp::Aesenclast || inst.op == InstOp::Aesdeclast);
+            if (inst.ops[1].kind == OperandKind::Mem) {
+                emit_effective_read_ea(e, node, inst.ops[1].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[1].mem, kScratch0);
+                e.ldr_q_uoff(17, kScratch0, 0);
+                if (node.load_order == MemOrder::AcquireRCpc || node.load_order == MemOrder::SeqCst) {
+                    e.dmb(A64DmbOpt::ISHLD);
+                }
+            } else {
+                e.ldr_q_uoff(17, kCpu, static_cast<uint32_t>(kOffsetYmm + (inst.ops[1].reg & 15u) * 32u));
+            }
+            if (inst.op == InstOp::Aesimc) {
+                e.aesimc(16, 17);
+            } else {
+                e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+                e.movi_16b_zero(18);
+                if (is_enc) {
+                    e.aese(16, 18);
+                    if (!is_last) e.aesmc(16, 16);
+                } else {
+                    e.aesd(16, 18);
+                    if (!is_last) e.aesimc(16, 16);
+                }
+                e.eor_16b(16, 16, 17);
+            }
+            e.str_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            break;
+        }
+
+        case InstOp::Pclmulqdq: {
+            const uint32_t vd = inst.ops[0].reg & 15u;
+            const uint8_t imm8 = static_cast<uint8_t>(inst.ops[2].imm);
+            e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            if (inst.ops[1].kind == OperandKind::Mem) {
+                emit_effective_read_ea(e, node, inst.ops[1].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[1].mem, kScratch0);
+                e.ldr_q_uoff(17, kScratch0, 0);
+                if (node.load_order == MemOrder::AcquireRCpc || node.load_order == MemOrder::SeqCst) {
+                    e.dmb(A64DmbOpt::ISHLD);
+                }
+            } else {
+                e.ldr_q_uoff(17, kCpu, static_cast<uint32_t>(kOffsetYmm + (inst.ops[1].reg & 15u) * 32u));
+            }
+            const bool a_hi = (imm8 & 0x01u) != 0;
+            const bool b_hi = (imm8 & 0x10u) != 0;
+            if (a_hi && b_hi) {
+                e.pmull2(16, 16, 17);
+            } else if (!a_hi && !b_hi) {
+                e.pmull(16, 16, 17);
+            } else if (a_hi) {
+                e.ext_16b(18, 16, 16, 8);
+                e.pmull(16, 18, 17);
+            } else {
+                e.ext_16b(18, 17, 17, 8);
+                e.pmull(16, 16, 18);
+            }
+            e.str_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            break;
+        }
+
+        case InstOp::Sha256msg1: {
+            const uint32_t vd = inst.ops[0].reg & 15u;
+            e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            if (inst.ops[1].kind == OperandKind::Mem) {
+                emit_effective_read_ea(e, node, inst.ops[1].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[1].mem, kScratch0);
+                e.ldr_q_uoff(17, kScratch0, 0);
+                if (node.load_order == MemOrder::AcquireRCpc || node.load_order == MemOrder::SeqCst) {
+                    e.dmb(A64DmbOpt::ISHLD);
+                }
+            } else {
+                e.ldr_q_uoff(17, kCpu, static_cast<uint32_t>(kOffsetYmm + (inst.ops[1].reg & 15u) * 32u));
+            }
+            e.sha256su0(16, 17);
+            e.str_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            break;
+        }
+
+        case InstOp::Sha256msg2: {
+            const uint32_t vd = inst.ops[0].reg & 15u;
+            e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            if (inst.ops[1].kind == OperandKind::Mem) {
+                emit_effective_read_ea(e, node, inst.ops[1].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[1].mem, kScratch0);
+                e.ldr_q_uoff(18, kScratch0, 0);
+                if (node.load_order == MemOrder::AcquireRCpc || node.load_order == MemOrder::SeqCst) {
+                    e.dmb(A64DmbOpt::ISHLD);
+                }
+            } else {
+                e.ldr_q_uoff(18, kCpu, static_cast<uint32_t>(kOffsetYmm + (inst.ops[1].reg & 15u) * 32u));
+            }
+            e.movi_16b_zero(17);
+            e.ins_s0(18, 17);
+            e.sha256su1(16, 17, 18);
+            e.str_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            break;
+        }
+
+        case InstOp::Sha256rnds2: {
+            const uint32_t vd = inst.ops[0].reg & 15u;
+            if (inst.ops[1].kind == OperandKind::Mem) {
+                emit_effective_read_ea(e, node, inst.ops[1].mem, kScratch0, kScratch4, kScratch5);
+                emit_host_ea_after_compute(e, inst, inst.ops[1].mem, kScratch0);
+                e.ldr_q_uoff(16, kScratch0, 0);
+                if (node.load_order == MemOrder::AcquireRCpc || node.load_order == MemOrder::SeqCst) {
+                    e.dmb(A64DmbOpt::ISHLD);
+                }
+            } else {
+                e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + (inst.ops[1].reg & 15u) * 32u));
+            }
+            e.rev64_4s(17, 16);
+            e.ldr_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            e.rev64_4s(16, 16);
+            e.zip2_2d(18, 17, 16);
+            e.zip1_2d(17, 17, 16);
+            e.orr_16b(16, 18, 18);
+            e.ldr_q_uoff(19, kCpu, static_cast<uint32_t>(kOffsetYmm));  // implicit XMM0
+            e.sha256h(18, 17, 19);
+            e.sha256h2(17, 16, 19);
+            e.zip2_2d(16, 17, 18);
+            e.rev64_4s(16, 16);
+            e.str_q_uoff(16, kCpu, static_cast<uint32_t>(kOffsetYmm + vd * 32u));
+            break;
+        }
+
         default:
             emit_exit_with_rip(e, inst.address, ExitReason::Unimplemented, kScratch0);
             break;
@@ -1652,7 +2064,7 @@ bool Tier1Compiler::compile_region(
     if (code == nullptr) return false;
 
     out_unit.entry_code = code;
-    out_unit.start_rip = entry_rip;
+    out_unit.start_rip = is_32bit ? (entry_rip & 0xFFFFFFFFULL) : entry_rip;
     out_unit.end_rip = cursor;
     out_unit.code_bytes = e.size_bytes();
     out_unit.stats = block.stats;

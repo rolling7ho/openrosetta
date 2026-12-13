@@ -113,6 +113,7 @@ public:
     void str_reg_x(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm);
     void ldr_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm, bool scale);
     void str_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg rm, bool scale);
+    void add_reg_uxtw(A64Reg rd, A64Reg rn, A64Reg rm);
 
     // FEAT_LRCPC / FEAT_LRCPC2 software x86-TSO ordering (ADR-003 Rule 3)
     void ldapur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9);
@@ -125,6 +126,10 @@ public:
     void ldaddal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
     void swpal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
     void casal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
+    void caspal(A64Reg rs, A64Reg rt, A64Reg rn);
+    void ldsetal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
+    void ldclral(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
+    void ldeoral(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn);
 
     // NEON 128-bit load/store & FP/SIMD operations (ARM DDI 0487 C7.2)
     void fmov_d_to_x(A64Reg rd, uint8_t vn);
@@ -176,6 +181,25 @@ public:
     void fmov_w_to_s(uint8_t vd, A64Reg rn);
     void ins_s0(uint8_t vd, uint8_t vn);
     void ins_d0(uint8_t vd, uint8_t vn);
+
+    // ARMv8 Crypto (FEAT_AES, FEAT_PMULL, FEAT_SHA256) & SIMD shuffle helpers
+    void aese(uint8_t vd, uint8_t vn);
+    void aesd(uint8_t vd, uint8_t vn);
+    void aesmc(uint8_t vd, uint8_t vn);
+    void aesimc(uint8_t vd, uint8_t vn);
+    void pmull(uint8_t vd, uint8_t vn, uint8_t vm);
+    void pmull2(uint8_t vd, uint8_t vn, uint8_t vm);
+    void ext_16b(uint8_t vd, uint8_t vn, uint8_t vm, uint8_t imm4);
+    void sha256h(uint8_t vd, uint8_t vn, uint8_t vm);
+    void sha256h2(uint8_t vd, uint8_t vn, uint8_t vm);
+    void sha256su0(uint8_t vd, uint8_t vn);
+    void sha256su1(uint8_t vd, uint8_t vn, uint8_t vm);
+    void rev32_16b(uint8_t vd, uint8_t vn);
+    void rev64_16b(uint8_t vd, uint8_t vn);
+    void rev64_4s(uint8_t vd, uint8_t vn);
+    void zip1_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void zip2_2d(uint8_t vd, uint8_t vn, uint8_t vm);
+    void movi_16b_zero(uint8_t vd);
 
     // Control flow
     void b(Label& lbl);

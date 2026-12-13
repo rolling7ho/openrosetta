@@ -20,6 +20,12 @@ public:
     virtual bool compare_exchange_u16(uint64_t vaddr, uint16_t& expected, uint16_t desired) = 0;
     virtual bool compare_exchange_u32(uint64_t vaddr, uint32_t& expected, uint32_t desired) = 0;
     virtual bool compare_exchange_u64(uint64_t vaddr, uint64_t& expected, uint64_t desired) = 0;
+    virtual bool compare_exchange_u128(uint64_t vaddr, __uint128_t& expected, __uint128_t desired) {
+        (void)vaddr;
+        (void)expected;
+        (void)desired;
+        return false;
+    }
     virtual bool fetch_code(uint64_t vaddr, uint8_t* dst, size_t max_bytes, size_t& out_len) const {
         size_t n = 0;
         for (size_t i = 0; i < max_bytes; ++i) {
@@ -43,6 +49,7 @@ public:
     bool compare_exchange_u16(uint64_t vaddr, uint16_t& expected, uint16_t desired) override;
     bool compare_exchange_u32(uint64_t vaddr, uint32_t& expected, uint32_t desired) override;
     bool compare_exchange_u64(uint64_t vaddr, uint64_t& expected, uint64_t desired) override;
+    bool compare_exchange_u128(uint64_t vaddr, __uint128_t& expected, __uint128_t desired) override;
 
 private:
     bool in_bounds(uint64_t vaddr, size_t size) const;
@@ -61,10 +68,14 @@ public:
     bool compare_exchange_u16(uint64_t vaddr, uint16_t& expected, uint16_t desired) override;
     bool compare_exchange_u32(uint64_t vaddr, uint32_t& expected, uint32_t desired) override;
     bool compare_exchange_u64(uint64_t vaddr, uint64_t& expected, uint64_t desired) override;
+    bool compare_exchange_u128(uint64_t vaddr, __uint128_t& expected, __uint128_t desired) override;
 
 private:
     uint8_t* translate(uint64_t vaddr) const {
-        return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(g32_base_ + vaddr));
+        if (g32_base_ != 0 && vaddr <= 0xFFFFFFFFULL) {
+            return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(g32_base_ + vaddr));
+        }
+        return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(vaddr));
     }
     uint64_t g32_base_ = 0;
 };
@@ -72,8 +83,11 @@ private:
 class Tier0Interpreter {
 public:
     static ExitReason execute_one(const DecodedInst& inst, CPUState& state, MemoryView& mem);
-    static ExitReason step(CPUState& state, MemoryView& mem);
-    static ExitReason run_until(CPUState& state, MemoryView& mem, uint64_t stop_rip, uint64_t max_steps);
+    static ExitReason step(
+        CPUState& state, MemoryView& mem, DecodeMode mode = DecodeMode::X86_64);
+    static ExitReason run_until(
+        CPUState& state, MemoryView& mem, uint64_t stop_rip, uint64_t max_steps,
+        DecodeMode mode = DecodeMode::X86_64);
 };
 
 }  // namespace openrosetta::core

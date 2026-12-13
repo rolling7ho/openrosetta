@@ -373,6 +373,10 @@ void Arm64Emitter::str_reg_lsl(uint8_t size_bytes, A64Reg rt, A64Reg rn, A64Reg 
     emit((sz << 30) | 0x38206800u | (rnum(rm) << 16) | s | (rnum(rn) << 5) | rnum(rt));
 }
 
+void Arm64Emitter::add_reg_uxtw(A64Reg rd, A64Reg rn, A64Reg rm) {
+    emit(0x8B204000u | (rnum(rm) << 16) | (rnum(rn) << 5) | rnum(rd));
+}
+
 void Arm64Emitter::ldapur(uint8_t size_bytes, A64Reg rt, A64Reg rn, int16_t simm9) {
     // FEAT_LRCPC2 LDAPUR: size | 0b011001010 | simm9 | 00 | Rn | Rt (ARM DDI 0487 C6.2.159)
     const uint32_t sz = enc_size_bits(size_bytes);
@@ -417,6 +421,27 @@ void Arm64Emitter::casal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn) {
     // FEAT_LSE CASAL: size | 001000 | 1 | L=1 | 1 | Rs | o0=1 | 11111 | Rn | Rt
     const uint32_t sz = enc_size_bits(size_bytes);
     emit((sz << 30) | 0x08E0FC00u | (rnum(rs) << 16) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::caspal(A64Reg rs, A64Reg rt, A64Reg rn) {
+    // FEAT_LSE CASPAL 64-bit pair (sz=1): 0x4860FC00 | (Rs << 16) | (Rn << 5) | Rt
+    // Caller must ensure rs and rt are even registers (pair Rs,Rs+1 and Rt,Rt+1).
+    emit(0x4860FC00u | (rnum(rs) << 16) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::ldsetal(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    emit((sz << 30) | 0x38E03000u | (rnum(rs) << 16) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::ldclral(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    emit((sz << 30) | 0x38E01000u | (rnum(rs) << 16) | (rnum(rn) << 5) | rnum(rt));
+}
+
+void Arm64Emitter::ldeoral(uint8_t size_bytes, A64Reg rs, A64Reg rt, A64Reg rn) {
+    const uint32_t sz = enc_size_bits(size_bytes);
+    emit((sz << 30) | 0x38E02000u | (rnum(rs) << 16) | (rnum(rn) << 5) | rnum(rt));
 }
 
 void Arm64Emitter::fmov_d_to_x(A64Reg rd, uint8_t vn) {
@@ -552,6 +577,76 @@ void Arm64Emitter::ins_s0(uint8_t vd, uint8_t vn) {
 
 void Arm64Emitter::ins_d0(uint8_t vd, uint8_t vn) {
     emit(0x6E080400u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::aese(uint8_t vd, uint8_t vn) {
+    emit(0x4E284800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::aesd(uint8_t vd, uint8_t vn) {
+    emit(0x4E285800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::aesmc(uint8_t vd, uint8_t vn) {
+    emit(0x4E286800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::aesimc(uint8_t vd, uint8_t vn) {
+    emit(0x4E287800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::pmull(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x0EE0E000u, vd, vn, vm));
+}
+
+void Arm64Emitter::pmull2(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x4EE0E000u, vd, vn, vm));
+}
+
+void Arm64Emitter::ext_16b(uint8_t vd, uint8_t vn, uint8_t vm, uint8_t imm4) {
+    emit(0x6E000000u | (static_cast<uint32_t>(vm & 31u) << 16) |
+         (static_cast<uint32_t>(imm4 & 15u) << 11) |
+         (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::sha256h(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x5E004000u, vd, vn, vm));
+}
+
+void Arm64Emitter::sha256h2(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x5E005000u, vd, vn, vm));
+}
+
+void Arm64Emitter::sha256su0(uint8_t vd, uint8_t vn) {
+    emit(0x5E282800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::sha256su1(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x5E006000u, vd, vn, vm));
+}
+
+void Arm64Emitter::rev32_16b(uint8_t vd, uint8_t vn) {
+    emit(0x6E200800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::rev64_16b(uint8_t vd, uint8_t vn) {
+    emit(0x4E200800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::rev64_4s(uint8_t vd, uint8_t vn) {
+    emit(0x4EA00800u | (static_cast<uint32_t>(vn & 31u) << 5) | static_cast<uint32_t>(vd & 31u));
+}
+
+void Arm64Emitter::zip1_2d(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x4EC03800u, vd, vn, vm));
+}
+
+void Arm64Emitter::zip2_2d(uint8_t vd, uint8_t vn, uint8_t vm) {
+    emit(neon_3op(0x4EC07800u, vd, vn, vm));
+}
+
+void Arm64Emitter::movi_16b_zero(uint8_t vd) {
+    emit(0x4F00E400u | static_cast<uint32_t>(vd & 31u));
 }
 
 void Arm64Emitter::b(Label& lbl) {

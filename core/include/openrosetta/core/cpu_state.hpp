@@ -69,6 +69,13 @@ struct alignas(64) CPUState {
     uint32_t mxcsr = 0x1F80u;
     ExitReason exit_reason = ExitReason::None;
     uint64_t exit_aux = 0;
+    // Phase 2B: x87 FPU / MMX state (appended after exit_aux to preserve all existing offsets).
+    // x87 ST(i) maps to fpu_regs[(fpu_top + i) & 7] holding IEEE-754 double bits; MM0..7 alias fpu_regs[0..7].
+    alignas(16) uint64_t fpu_regs[8]{};
+    uint16_t fpu_cw = 0x037Fu;
+    uint16_t fpu_sw = 0;
+    uint16_t fpu_tw = 0xFFFFu;
+    uint8_t fpu_top = 0;
 };
 
 // Fixed struct offsets shared with core/src/jit_trampoline_arm64.S and tier1_compiler.cpp
@@ -84,6 +91,11 @@ inline constexpr size_t kOffsetHostCommpage = 688;
 inline constexpr size_t kOffsetMxcsr = 696;
 inline constexpr size_t kOffsetExitReason = 700;
 inline constexpr size_t kOffsetExitAux = 704;
+inline constexpr size_t kOffsetFpuRegs = 720;
+inline constexpr size_t kOffsetFpuCw = 784;
+inline constexpr size_t kOffsetFpuSw = 786;
+inline constexpr size_t kOffsetFpuTw = 788;
+inline constexpr size_t kOffsetFpuTop = 790;
 
 static_assert(offsetof(CPUState, gpr) == kOffsetGpr);
 static_assert(offsetof(CPUState, rip) == kOffsetRip);
@@ -97,5 +109,10 @@ static_assert(offsetof(CPUState, host_commpage) == kOffsetHostCommpage);
 static_assert(offsetof(CPUState, mxcsr) == kOffsetMxcsr);
 static_assert(offsetof(CPUState, exit_reason) == kOffsetExitReason);
 static_assert(offsetof(CPUState, exit_aux) == kOffsetExitAux);
+static_assert(offsetof(CPUState, fpu_regs) == kOffsetFpuRegs);
+static_assert(offsetof(CPUState, fpu_cw) == kOffsetFpuCw);
+static_assert(offsetof(CPUState, fpu_sw) == kOffsetFpuSw);
+static_assert(offsetof(CPUState, fpu_tw) == kOffsetFpuTw);
+static_assert(offsetof(CPUState, fpu_top) == kOffsetFpuTop);
 
 }  // namespace openrosetta::core

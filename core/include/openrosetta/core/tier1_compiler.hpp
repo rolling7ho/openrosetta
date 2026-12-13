@@ -32,7 +32,8 @@ public:
         const MemoryView& mem,
         const ElisionConfig& elision_cfg,
         CompiledUnit& out_unit,
-        size_t max_insts = 256
+        size_t max_insts = 256,
+        DecodeMode mode = DecodeMode::X86_64
     );
 
     // Executes a compiled unit starting from CPUState::rip until it exits the region.
