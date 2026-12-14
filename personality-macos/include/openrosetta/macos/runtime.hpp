@@ -128,6 +128,7 @@ private:
     AbiBridge abi_;
     AtomicRuntimeStats stats_{};
 
+    mutable std::shared_mutex program_mu_;
     mutable std::shared_mutex cache_mu_;
     std::atomic<uint64_t> cache_generation_{0};
     std::unordered_map<uint64_t, core::CompiledUnit> jit_cache_;

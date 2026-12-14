@@ -46,6 +46,7 @@ add_library(openrosetta_macos STATIC
     personality-macos/src/darwin_syscalls.cpp
     personality-macos/src/cpp_unwind_bridge.cpp
     personality-macos/src/abi_bridge.mm
+    personality-macos/src/app_wrapper.mm
     personality-macos/src/abi_trampolines_arm64.S
     personality-macos/src/runtime.cpp
 )
@@ -60,6 +61,11 @@ target_link_libraries(openrosetta_macos PUBLIC
     "-framework CoreGraphics"
     "-framework Foundation"
     "-framework AppKit"
+    "-framework Metal"
+    "-framework QuartzCore"
+    "-framework IOKit"
+    "-framework Security"
+    "-framework CoreAudio"
 )
 
 target_compile_options(openrosetta_macos PRIVATE
@@ -724,6 +730,91 @@ if(NOT OPENROSETTA_ASAN)
         COMMAND codesign -f -s - $<TARGET_FILE:test_wine_seh>
     )
     add_test(NAME test_wine_seh COMMAND test_wine_seh)
+
+    # 12. Phase 2E Personality A Dynamic dlopen/dlsym, Expanded SDKs, App Wrapper, and Unmodified CLIs
+    set(GUEST_PLUGIN_X86 "${CMAKE_CURRENT_BINARY_DIR}/libguest_plugin_x86_64.dylib")
+    set(GUEST_DLOPEN_SDK_X86 "${CMAKE_CURRENT_BINARY_DIR}/guest_dlopen_sdk_x86_64")
+    set(GUEST_METAL_APP_DIR "${CMAKE_CURRENT_BINARY_DIR}/GuestMetalApp.app")
+    set(GUEST_METAL_APP_BIN "${GUEST_METAL_APP_DIR}/Contents/MacOS/GuestMetalApp")
+
+    file(MAKE_DIRECTORY "${GUEST_METAL_APP_DIR}/Contents/MacOS")
+    file(WRITE "${GUEST_METAL_APP_DIR}/Contents/Info.plist"
+"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+"<plist version=\"1.0\"><dict>"
+"<key>CFBundleExecutable</key><string>GuestMetalApp</string>"
+"<key>CFBundleIdentifier</key><string>com.openrosetta.guest.metalapp</string>"
+"<key>CFBundleName</key><string>GuestMetalApp</string>"
+"<key>CFBundlePackageType</key><string>APPL</string>"
+"<key>CFBundleVersion</key><string>1</string>"
+"<key>NSPrincipalClass</key><string>NSApplication</string>"
+"</dict></plist>\n")
+
+    add_custom_command(
+        OUTPUT ${GUEST_PLUGIN_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -shared -Wall -Wextra -Werror
+                -install_name @loader_path/libguest_plugin_x86_64.dylib
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_plugin_x86_64.c
+                -o ${GUEST_PLUGIN_X86}
+        COMMAND codesign -f -s - ${GUEST_PLUGIN_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_plugin_x86_64.c
+        COMMENT "Building x86_64 libguest_plugin_x86_64.dylib"
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_DLOPEN_SDK_X86}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -fobjc-arc -Wall -Wextra -Werror
+                -framework CoreFoundation -framework CoreGraphics -framework Foundation
+                -framework Metal -framework QuartzCore -framework IOKit
+                -framework Security -framework CoreAudio
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_dlopen_sdk.m
+                -o ${GUEST_DLOPEN_SDK_X86}
+        COMMAND codesign -f -s - ${GUEST_DLOPEN_SDK_X86}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_dlopen_sdk.m
+        COMMENT "Building x86_64 guest_dlopen_sdk_x86_64"
+    )
+    add_custom_command(
+        OUTPUT ${GUEST_METAL_APP_BIN}
+        COMMAND /usr/bin/clang -arch x86_64 -O2 -fobjc-arc -Wall -Wextra -Werror
+                -framework AppKit -framework Foundation -framework Metal -framework QuartzCore
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_metal_appkit.m
+                -o ${GUEST_METAL_APP_BIN}
+        COMMAND codesign -f -s - ${GUEST_METAL_APP_DIR}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/guests/guest_metal_appkit.m
+        COMMENT "Building x86_64 GuestMetalApp.app"
+    )
+    add_custom_target(phase2e_guests ALL DEPENDS
+        ${GUEST_PLUGIN_X86} ${GUEST_DLOPEN_SDK_X86} ${GUEST_METAL_APP_BIN}
+    )
+
+    add_executable(test_macos_dlopen_sdk tests/test_macos_dlopen_sdk.cpp)
+    target_compile_options(test_macos_dlopen_sdk PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(test_macos_dlopen_sdk openrosetta phase2e_guests)
+    add_custom_command(TARGET test_macos_dlopen_sdk POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_macos_dlopen_sdk>
+    )
+    add_test(NAME test_macos_dlopen_sdk
+             COMMAND test_macos_dlopen_sdk $<TARGET_FILE:openrosetta> ${GUEST_DLOPEN_SDK_X86} ${GUEST_PLUGIN_X86})
+
+    add_executable(test_personality_macos_metal_appkit_wrap tests/test_personality_macos_metal_appkit_wrap.mm)
+    target_link_libraries(test_personality_macos_metal_appkit_wrap PRIVATE openrosetta_macos)
+    target_compile_options(test_personality_macos_metal_appkit_wrap PRIVATE
+        $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc -Wall -Wextra -Werror -Wno-unused-parameter>
+    )
+    add_dependencies(test_personality_macos_metal_appkit_wrap openrosetta phase2e_guests)
+    add_custom_command(TARGET test_personality_macos_metal_appkit_wrap POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_personality_macos_metal_appkit_wrap>
+    )
+    add_test(NAME test_personality_macos_metal_appkit_wrap
+             COMMAND test_personality_macos_metal_appkit_wrap $<TARGET_FILE:openrosetta> ${GUEST_METAL_APP_DIR})
+
+    add_executable(test_personality_macos_real_cli tests/test_personality_macos_real_cli.cpp)
+    target_compile_options(test_personality_macos_real_cli PRIVATE -Wall -Wextra -Werror)
+    add_dependencies(test_personality_macos_real_cli openrosetta)
+    add_custom_command(TARGET test_personality_macos_real_cli POST_BUILD
+        COMMAND codesign -f -s - $<TARGET_FILE:test_personality_macos_real_cli>
+    )
+    add_test(NAME test_personality_macos_real_cli
+             COMMAND test_personality_macos_real_cli $<TARGET_FILE:openrosetta>)
 else()
     add_executable(test_mt_jit_epoch_asan tests/test_mt_jit_epoch.cpp)
     target_include_directories(test_mt_jit_epoch_asan PRIVATE

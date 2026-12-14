@@ -37,8 +37,15 @@ SDK_HEADERS = [
     "<pthread.h>",
     "<spawn.h>",
     "<dlfcn.h>",
+    "<zlib.h>",
+    "<dispatch/dispatch.h>",
     "<CoreFoundation/CoreFoundation.h>",
-    "<CoreGraphics/CGGeometry.h>",
+    "<CoreGraphics/CoreGraphics.h>",
+    "<Metal/Metal.h>",
+    "<QuartzCore/QuartzCore.h>",
+    "<IOKit/IOKitLib.h>",
+    "<Security/Security.h>",
+    "<CoreAudio/CoreAudio.h>",
 ]
 
 
@@ -197,7 +204,7 @@ def classify_type(lib, ty: CXType, is_ret: bool) -> str | None:
         sz = lib.clang_Type_getSizeOf(canon)
         if "CGRect" in sp and sz == 32:
             return "Hfa4Double"
-        if ("CGSize" in sp or "CGPoint" in sp) and sz == 16:
+        if ("CGSize" in sp or "CGPoint" in sp or "CGVector" in sp) and sz == 16:
             return "Hfa2Double"
         if sz == 8:
             return "Int64"

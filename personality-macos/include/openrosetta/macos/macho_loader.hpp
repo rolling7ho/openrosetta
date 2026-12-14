@@ -90,6 +90,21 @@ public:
         std::string& out_message
     );
 
+    // Dynamically maps an x86_64 guest .dylib (and its non-system dependencies) into an active
+    // LoadedProgram, applying fixups/bindings across [out_first_new_index, images.size()).
+    static bool load_dylib(
+        const std::string& dylib_path,
+        const SymbolResolver& host_resolver,
+        LoadedProgram& inout_program,
+        size_t& out_first_new_index,
+        size_t& out_target_index,
+        LoadError& out_error,
+        std::string& out_message
+    );
+
+    // Queries the Mach-O LC_DYLD_EXPORTS_TRIE / export trie of an already-loaded image.
+    static uint64_t lookup_export(const LoadedImage& image, std::string_view symbol_name);
+
     // Resolves a Thread-Local Variable descriptor referenced in %rdi during __tlv_bootstrap.
     static uint64_t resolve_tlv_address(const LoadedProgram& prog, uint64_t descriptor_va);
 

@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <libkern/OSByteOrder.h>
 #include <mach-o/fat.h>
@@ -91,8 +92,38 @@ std::string dirname_of(const std::string& p) {
     return (slash == std::string::npos) ? "." : p.substr(0, slash);
 }
 
+std::string canonical_path_of(const std::string& p) {
+    char resolved[4096]{};
+    if (realpath(p.c_str(), resolved) != nullptr) {
+        return std::string(resolved);
+    }
+    return p;
+}
+
 bool is_system_dylib(std::string_view dep) {
     return dep.starts_with("/usr/lib/") || dep.starts_with("/System/Library/");
+}
+
+std::string resolve_dep_path(
+    const LoadedImage& parent, const std::string& exe_dir, const std::string& dep) {
+    if (dep.starts_with("@loader_path/")) {
+        return dirname_of(parent.path) + "/" + dep.substr(13);
+    }
+    if (dep.starts_with("@executable_path/")) {
+        return exe_dir + "/" + dep.substr(17);
+    }
+    if (dep.starts_with("@rpath/")) {
+        const std::string rel = dep.substr(7);
+        for (const auto& rp : parent.rpaths) {
+            std::string cand = rp;
+            if (cand.starts_with("@loader_path")) cand = dirname_of(parent.path) + cand.substr(12);
+            else if (cand.starts_with("@executable_path")) cand = exe_dir + cand.substr(16);
+            cand += "/" + rel;
+            if (access(cand.c_str(), R_OK) == 0) return cand;
+        }
+        return exe_dir + "/" + rel;
+    }
+    return dep;
 }
 
 struct ParsedImageMeta {
@@ -287,43 +318,49 @@ uint64_t MachOLoader::resolve_tlv_address(const LoadedProgram& prog, uint64_t de
     return reinterpret_cast<uint64_t>(blk) + desc->offset;
 }
 
-bool MachOLoader::load(
-    const std::string& executable_path,
-    const SymbolResolver& host_resolver,
-    LoadedProgram& out_program,
+namespace {
+
+bool load_images_from_root(
+    const std::string& root_path,
+    const std::string& exe_dir,
+    const MachOLoader::SymbolResolver& host_resolver,
+    LoadedProgram& prog,
+    size_t& out_first_new_index,
+    size_t& out_target_index,
     LoadError& out_error,
     std::string& out_message) {
-    out_program = LoadedProgram{};
     out_error = LoadError::None;
     out_message.clear();
 
-    const std::string exe_dir = dirname_of(executable_path);
     std::unordered_map<std::string, size_t> loaded_paths;
-    std::vector<ParsedImageMeta> metas;
+    for (size_t k = 0; k < prog.images.size(); ++k) {
+        loaded_paths[canonical_path_of(prog.images[k].path)] = k;
+    }
 
-    auto resolve_dep_path = [&](const LoadedImage& parent, const std::string& dep) -> std::string {
-        if (dep.starts_with("@loader_path/")) {
-            return dirname_of(parent.path) + "/" + dep.substr(13);
-        }
-        if (dep.starts_with("@executable_path/")) {
-            return exe_dir + "/" + dep.substr(17);
-        }
-        if (dep.starts_with("@rpath/")) {
-            const std::string rel = dep.substr(7);
-            for (const auto& rp : parent.rpaths) {
-                std::string cand = rp;
-                if (cand.starts_with("@loader_path")) cand = dirname_of(parent.path) + cand.substr(12);
-                else if (cand.starts_with("@executable_path")) cand = exe_dir + cand.substr(16);
-                cand += "/" + rel;
-                if (access(cand.c_str(), R_OK) == 0) return cand;
+    const std::string canon_root = canonical_path_of(root_path);
+    if (auto it = loaded_paths.find(canon_root); it != loaded_paths.end()) {
+        out_first_new_index = prog.images.size();
+        out_target_index = it->second;
+        return true;
+    }
+
+    const size_t first_new = prog.images.size();
+    out_first_new_index = first_new;
+    std::vector<ParsedImageMeta> new_metas;
+
+    auto rollback = [&]() {
+        for (size_t k = first_new; k < prog.images.size(); ++k) {
+            if (prog.images[k].mapped_base != nullptr && prog.images[k].mapped_size > 0) {
+                munmap(prog.images[k].mapped_base, prog.images[k].mapped_size);
+                prog.images[k].mapped_base = nullptr;
             }
-            return exe_dir + "/" + rel;
         }
-        return dep;
+        prog.images.resize(first_new);
     };
 
     auto map_single_image = [&](const std::string& path, size_t& out_idx) -> bool {
-        if (auto it = loaded_paths.find(path); it != loaded_paths.end()) {
+        const std::string canon = canonical_path_of(path);
+        if (auto it = loaded_paths.find(canon); it != loaded_paths.end()) {
             out_idx = it->second;
             return true;
         }
@@ -535,45 +572,50 @@ bool MachOLoader::load(
                 img.tbss_size);
         }
 
-        out_idx = out_program.images.size();
-        loaded_paths[path] = out_idx;
-        out_program.images.push_back(std::move(img));
-        metas.push_back(std::move(meta));
+        out_idx = prog.images.size();
+        loaded_paths[canon] = out_idx;
+        prog.images.push_back(std::move(img));
+        new_metas.push_back(std::move(meta));
         return true;
     };
 
-    size_t main_idx = 0;
-    if (!map_single_image(executable_path, main_idx)) return false;
+    size_t root_idx = 0;
+    if (!map_single_image(root_path, root_idx)) {
+        rollback();
+        return false;
+    }
+    out_target_index = root_idx;
 
-    // BFS load non-system guest .dylib dependencies
-    for (size_t i = 0; i < out_program.images.size(); ++i) {
-        std::vector<std::string> deps = out_program.images[i].dylib_deps;
+    for (size_t i = first_new; i < prog.images.size(); ++i) {
+        std::vector<std::string> deps = prog.images[i].dylib_deps;
         for (const auto& dep : deps) {
-            if (is_system_dylib(dep)) continue;
-            std::string resolved = resolve_dep_path(out_program.images[i], dep);
+            if (is_system_dylib(dep)) {
+                (void)dlopen(dep.c_str(), RTLD_LAZY | RTLD_GLOBAL);
+                continue;
+            }
+            std::string resolved = resolve_dep_path(prog.images[i], exe_dir, dep);
             if (access(resolved.c_str(), R_OK) != 0) continue;
             size_t dep_idx = 0;
-            if (!map_single_image(resolved, dep_idx)) return false;
+            if (!map_single_image(resolved, dep_idx)) {
+                rollback();
+                return false;
+            }
         }
     }
 
     auto resolve_symbol_global = [&](std::string_view name, bool is_weak) -> uint64_t {
-        for (const auto& g : out_program.images) {
-            if (g.exports_off > 0 && g.exports_size > 0) {
-                const uint8_t* trie = g.file_bytes.data() + g.slice_offset + g.exports_off;
-                uint64_t off = lookup_export_trie(trie, g.exports_size, name);
-                if (off != 0) {
-                    return reinterpret_cast<uint64_t>(g.mapped_base) + off;
-                }
+        for (const auto& g : prog.images) {
+            uint64_t exported = MachOLoader::lookup_export(g, name);
+            if (exported != 0) {
+                return exported;
             }
         }
         return host_resolver(name, is_weak);
     };
 
-    // Apply fixups / relocations / bindings for every loaded image
-    for (size_t i = 0; i < out_program.images.size(); ++i) {
-        auto& img = out_program.images[i];
-        const auto& meta = metas[i];
+    for (size_t i = first_new; i < prog.images.size(); ++i) {
+        auto& img = prog.images[i];
+        const auto& meta = new_metas[i - first_new];
         const uint8_t* slice = img.file_bytes.data() + img.slice_offset;
 
         if (meta.chained_off > 0 && meta.chained_size > 0) {
@@ -625,6 +667,7 @@ bool MachOLoader::load(
                                 if (target == 0 && !is_weak) {
                                     out_error = LoadError::UnresolvedSymbol;
                                     out_message = "Unresolved Mach-O symbol: " + std::string(sname);
+                                    rollback();
                                     return false;
                                 }
                                 uint64_t val = (target != 0) ? (target + static_cast<uint64_t>(addend)) : 0ULL;
@@ -741,6 +784,7 @@ bool MachOLoader::load(
                 if (target == 0 && !is_weak) {
                     out_error = LoadError::UnresolvedSymbol;
                     out_message = "Unresolved legacy Mach-O symbol: " + std::string(sym_name);
+                    rollback();
                     return false;
                 }
                 const uint64_t val = (target != 0) ? (target + static_cast<uint64_t>(addend)) : 0ULL;
@@ -815,9 +859,18 @@ bool MachOLoader::load(
             return true;
         };
 
-        if (!run_bind_stream(meta.dyld_bind_off, meta.dyld_bind_size, false)) return false;
-        if (!run_bind_stream(meta.dyld_weak_off, meta.dyld_weak_size, false)) return false;
-        if (!run_bind_stream(meta.dyld_lazy_off, meta.dyld_lazy_size, true)) return false;
+        if (!run_bind_stream(meta.dyld_bind_off, meta.dyld_bind_size, false)) {
+            rollback();
+            return false;
+        }
+        if (!run_bind_stream(meta.dyld_weak_off, meta.dyld_weak_size, false)) {
+            rollback();
+            return false;
+        }
+        if (!run_bind_stream(meta.dyld_lazy_off, meta.dyld_lazy_size, true)) {
+            rollback();
+            return false;
+        }
 
         // Collect S_MOD_INIT_FUNC_POINTERS after chained fixups/rebasing have slid pointers
         for (const auto& [lo, hi] : meta.mod_init_ranges) {
@@ -853,8 +906,72 @@ bool MachOLoader::load(
         }
     }
 
+    return true;
+}
+
+}  // namespace
+
+uint64_t MachOLoader::lookup_export(const LoadedImage& image, std::string_view symbol_name) {
+    if (image.exports_off == 0 || image.exports_size == 0 || image.mapped_base == nullptr) {
+        return 0ULL;
+    }
+    const uint8_t* trie = image.file_bytes.data() + image.slice_offset + image.exports_off;
+    uint64_t off = lookup_export_trie(trie, image.exports_size, symbol_name);
+    if (off == 0 && !symbol_name.empty() && symbol_name.front() != '_') {
+        std::string underscored("_");
+        underscored.append(symbol_name);
+        off = lookup_export_trie(trie, image.exports_size, underscored);
+    }
+    if (off != 0) {
+        return reinterpret_cast<uint64_t>(image.mapped_base) + off;
+    }
+    return 0ULL;
+}
+
+bool MachOLoader::load(
+    const std::string& executable_path,
+    const SymbolResolver& host_resolver,
+    LoadedProgram& out_program,
+    LoadError& out_error,
+    std::string& out_message) {
+    out_program = LoadedProgram{};
+    size_t first_new = 0;
+    size_t main_idx = 0;
+    if (!load_images_from_root(
+            executable_path,
+            dirname_of(executable_path),
+            host_resolver,
+            out_program,
+            first_new,
+            main_idx,
+            out_error,
+            out_message)) {
+        return false;
+    }
     out_program.entry_rip = out_program.images[main_idx].entry_rip;
     return true;
+}
+
+bool MachOLoader::load_dylib(
+    const std::string& dylib_path,
+    const SymbolResolver& host_resolver,
+    LoadedProgram& inout_program,
+    size_t& out_first_new_index,
+    size_t& out_target_index,
+    LoadError& out_error,
+    std::string& out_message) {
+    const std::string exe_dir = !inout_program.images.empty()
+                                    ? dirname_of(inout_program.images[0].path)
+                                    : dirname_of(dylib_path);
+    return load_images_from_root(
+        dylib_path,
+        exe_dir,
+        host_resolver,
+        inout_program,
+        out_first_new_index,
+        out_target_index,
+        out_error,
+        out_message);
 }
 
 }  // namespace openrosetta::macos

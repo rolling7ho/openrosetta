@@ -15,15 +15,19 @@
 #include <cstring>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <err.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <mach/mach_time.h>
+#include <mach/mach_vm.h>
 #include <mutex>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
 #include <spawn.h>
 #include <string>
+#include <sys/ioctl.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -86,6 +90,28 @@ enum class SpecialKind : uint8_t {
     CFBundleGetMainBundle,
     PthreadCreate,
     PthreadExit,
+    DlOpen,
+    DlSym,
+    DlClose,
+    DlError,
+    ChkstkDarwin,
+    SprintfChk,
+    SnprintfChk,
+    PrintfChk,
+    FprintfChk,
+    Asprintf,
+    Err,
+    Errx,
+    Errc,
+    Warn,
+    Warnx,
+    Warnc,
+    Sscanf,
+    OpenVariadic,
+    FcntlVariadic,
+    IoctlVariadic,
+    Mergesort,
+    Heapsort,
 };
 
 struct GuestPthreadArgs {
@@ -111,6 +137,7 @@ struct ObjCParsedSig {
     SdkArgClass ret_class = SdkArgClass::Int64;
     uint8_t nargs = 0;  // excluding self, _cmd
     SdkArgClass args[10]{};
+    uint8_t arg_struct_words[10]{};
 };
 
 enum class ReverseKind : uint8_t {
@@ -135,6 +162,18 @@ bool is_known_data_symbol(std::string_view name) {
         return true;
     }
     static constexpr std::string_view kDataNames[] = {
+        "__DefaultRuneLocale",
+        "___mb_cur_max",
+        "_optind",
+        "_optarg",
+        "_opterr",
+        "_optopt",
+        "_optreset",
+        "_suboptarg",
+        "_mach_task_self_",
+        "_tzname",
+        "_timezone",
+        "_daylight",
         "___stdinp",
         "___stdoutp",
         "___stderrp",
@@ -146,6 +185,16 @@ bool is_known_data_symbol(std::string_view name) {
         "__objc_empty_cache",
         "_kCFAllocatorDefault",
         "_kCFAllocatorNull",
+        "_kCFBooleanTrue",
+        "_kCFBooleanFalse",
+        "_kCFTypeArrayCallBacks",
+        "_kCFTypeDictionaryKeyCallBacks",
+        "_kCFTypeDictionaryValueCallBacks",
+        "_kIOMainPortDefault",
+        "_kIOMasterPortDefault",
+        "_kSecClass",
+        "_kSecReturnData",
+        "_kSecRandomDefault",
         "_CGRectZero",
         "_CGRectNull",
         "_CGPointZero",
@@ -163,6 +212,115 @@ bool is_known_data_symbol(std::string_view name) {
         if (name == s) return true;
     }
     return false;
+}
+
+bool is_host_data_pointer(void* ptr) {
+    if (ptr == nullptr) return false;
+    mach_vm_address_t addr = reinterpret_cast<mach_vm_address_t>(ptr);
+    mach_vm_size_t size = 0;
+    natural_t depth = 16;
+    vm_region_submap_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    kern_return_t kr = mach_vm_region_recurse(
+        mach_task_self(), &addr, &size, &depth,
+        reinterpret_cast<vm_region_recurse_info_t>(&info), &count);
+    if (kr != KERN_SUCCESS || addr > reinterpret_cast<mach_vm_address_t>(ptr)) {
+        return false;
+    }
+    return (info.protection & VM_PROT_EXECUTE) == 0;
+}
+
+std::string_view strip_abi_suffix(std::string_view name) {
+    if (name.starts_with("_OBJC_")) return name;
+    const size_t pos = name.find('$');
+    return (pos != std::string_view::npos) ? name.substr(0, pos) : name;
+}
+
+std::pair<size_t, size_t> objc_encoded_type_size_align(const char*& p) {
+    while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V') ++p;
+    if (!*p) return {8, 8};
+    const char c = *p++;
+    switch (c) {
+    case 'c': case 'C': case 'B': return {1, 1};
+    case 's': case 'S': return {2, 2};
+    case 'i': case 'I': case 'f': return {4, 4};
+    case 'l': case 'L': case 'q': case 'Q': case 'd':
+    case ':': case '#': case '*': case '?': case 'v':
+        return {8, 8};
+    case '@':
+        if (*p == '?') ++p;
+        if (*p == '"') {
+            ++p;
+            while (*p && *p != '"') ++p;
+            if (*p == '"') ++p;
+        }
+        return {8, 8};
+    case '^':
+        if (*p == '{' || *p == '(' || *p == '[') {
+            --p;
+            const char open = *++p;
+            const char close = (open == '{') ? '}' : ((open == '(') ? ')' : ']');
+            int depth = 1;
+            ++p;
+            while (*p && depth > 0) {
+                if (*p == open) ++depth;
+                else if (*p == close) --depth;
+                ++p;
+            }
+        } else if (*p && (*p < '0' || *p > '9')) {
+            ++p;
+        }
+        return {8, 8};
+    case '{': {
+        while (*p && *p != '=' && *p != '}') ++p;
+        if (*p != '=') {
+            if (*p == '}') ++p;
+            return {8, 8};
+        }
+        ++p;
+        size_t off = 0;
+        size_t max_align = 1;
+        while (*p && *p != '}') {
+            auto [fsz, falign] = objc_encoded_type_size_align(p);
+            if (falign > 1) off = (off + falign - 1) & ~(falign - 1);
+            off += fsz;
+            if (falign > max_align) max_align = falign;
+        }
+        if (*p == '}') ++p;
+        if (max_align > 1) off = (off + max_align - 1) & ~(max_align - 1);
+        return {off > 0 ? off : 8, max_align};
+    }
+    case '(': {
+        while (*p && *p != '=' && *p != ')') ++p;
+        if (*p != '=') {
+            if (*p == ')') ++p;
+            return {8, 8};
+        }
+        ++p;
+        size_t max_sz = 0;
+        size_t max_align = 1;
+        while (*p && *p != ')') {
+            auto [fsz, falign] = objc_encoded_type_size_align(p);
+            if (fsz > max_sz) max_sz = fsz;
+            if (falign > max_align) max_align = falign;
+        }
+        if (*p == ')') ++p;
+        return {max_sz > 0 ? max_sz : 8, max_align};
+    }
+    case '[': {
+        size_t count = 0;
+        while (*p >= '0' && *p <= '9') {
+            count = count * 10 + static_cast<size_t>(*p - '0');
+            ++p;
+        }
+        auto [esz, ealign] = objc_encoded_type_size_align(p);
+        while (*p && *p != ']') ++p;
+        if (*p == ']') ++p;
+        return {count * esz, ealign};
+    }
+    default:
+        return {8, 8};
+    }
 }
 
 const SdkThunkDesc* lookup_sdk_desc(std::string_view sym) {
@@ -199,10 +357,12 @@ bool parse_objc_type_encoding(const char* enc, ObjCParsedSig& out) {
     // Skip qualifiers
     while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V') ++p;
 
-    if (std::strncmp(p, "{CGRect=", 8) == 0 || std::strncmp(p, "{_NSRect=", 9) == 0) {
+    if (std::strncmp(p, "{CGRect=", 8) == 0 || std::strncmp(p, "{_NSRect=", 9) == 0 ||
+        std::strncmp(p, "{?=dddd}", 8) == 0) {
         out.ret_class = SdkArgClass::Hfa4Double;
         skip_balanced('{', '}');
     } else if (std::strncmp(p, "{CGPoint=", 9) == 0 || std::strncmp(p, "{CGSize=", 8) == 0 ||
+               std::strncmp(p, "{CGVector=", 10) == 0 ||
                std::strncmp(p, "{_NSPoint=", 10) == 0 || std::strncmp(p, "{_NSSize=", 9) == 0) {
         out.ret_class = SdkArgClass::Hfa2Double;
         skip_balanced('{', '}');
@@ -230,12 +390,25 @@ bool parse_objc_type_encoding(const char* enc, ObjCParsedSig& out) {
         while (*p == 'r' || *p == 'n' || *p == 'N' || *p == 'o' || *p == 'O' || *p == 'R' || *p == 'V') ++p;
         if (!*p) break;
         SdkArgClass cls = SdkArgClass::Int64;
+        uint8_t struct_words = 0;
         if (*p == '{') {
-            if (std::strncmp(p, "{CGRect=", 8) == 0 || std::strncmp(p, "{_NSRect=", 9) == 0) {
+            if (std::strncmp(p, "{CGRect=", 8) == 0 || std::strncmp(p, "{_NSRect=", 9) == 0 ||
+                std::strncmp(p, "{?=dddd}", 8) == 0) {
                 cls = SdkArgClass::Hfa4Double;
             } else if (std::strncmp(p, "{CGPoint=", 9) == 0 || std::strncmp(p, "{CGSize=", 8) == 0 ||
+                       std::strncmp(p, "{CGVector=", 10) == 0 ||
                        std::strncmp(p, "{_NSPoint=", 10) == 0 || std::strncmp(p, "{_NSSize=", 9) == 0) {
                 cls = SdkArgClass::Hfa2Double;
+            } else {
+                const char* sp = p;
+                auto [ssz, malign] = objc_encoded_type_size_align(sp);
+                (void)malign;
+                if (ssz > 16u) {
+                    cls = SdkArgClass::IndirectStruct;
+                    struct_words = static_cast<uint8_t>((ssz + 7u) / 8u);
+                } else if (ssz > 8u) {
+                    cls = SdkArgClass::Pair64;
+                }
             }
             skip_balanced('{', '}');
         } else if (*p == 'd') {
@@ -260,7 +433,9 @@ bool parse_objc_type_encoding(const char* enc, ObjCParsedSig& out) {
         }
         while (*p >= '0' && *p <= '9') ++p;
         if (slot >= 2 && out.nargs < 10) {
-            out.args[out.nargs++] = cls;
+            out.args[out.nargs] = cls;
+            out.arg_struct_words[out.nargs] = struct_words;
+            ++out.nargs;
         }
         ++slot;
     }
@@ -405,10 +580,19 @@ struct AbiBridge::Impl {
         const SdkThunkDesc* sdk = nullptr;
     };
 
+    struct GuestDlHandle {
+        uint64_t handle = 0;
+        std::string path;
+        size_t image_index = 0;
+        uint32_t refcount = 0;
+    };
+
     core::JitArena& reverse_arena;
     GuestCallbackInvoker invoker;
     std::function<void()> on_concurrency;
     GuestThreadSpawner thread_spawner;
+    GuestDylibLoader dylib_loader;
+    GuestExportLookup guest_export_lookup;
     const LoadedProgram* program = nullptr;
     std::string guest_exe_path;
 
@@ -419,10 +603,26 @@ struct AbiBridge::Impl {
     std::unordered_map<uint64_t, void*> reverse_cache;
     std::unordered_set<uint64_t> reverse_tramps;
     std::vector<std::unique_ptr<ReverseStubCtx>> reverse_ctxs;
+    std::vector<GuestDlHandle> guest_dl_handles;
+    std::unordered_map<void*, uint32_t> host_dl_handles;
+    std::string last_dlerror;
+    std::string dlerror_buf;
     std::mutex mu;
+
+    static constexpr uint64_t kGuestDlHandleSelf = 0x7FF100000000ULL;
+    static constexpr uint64_t kGuestDlHandleBase = 0x7FF100000000ULL;
+    static constexpr uint64_t kGuestDlHandleLimit = 0x7FF200000000ULL;
 
     Impl(core::JitArena& arena, GuestCallbackInvoker inv)
         : reverse_arena(arena), invoker(std::move(inv)) {}
+
+    void set_dlerror(std::string msg) {
+        std::lock_guard<std::mutex> lk(mu);
+        last_dlerror = std::move(msg);
+    }
+
+    uint64_t resolve_symbol_locked(std::string_view name, bool is_weak);
+    uint64_t register_resolved_fn_locked(const std::string& key, SpecialKind kind, void* host_fn, const SdkThunkDesc* sdk);
 
     uint64_t remap_objc_receiver(uint64_t raw) {
         std::lock_guard<std::mutex> lk(mu);
@@ -505,77 +705,110 @@ void AbiBridge::set_thread_spawner(GuestThreadSpawner spawner) {
     impl_->thread_spawner = std::move(spawner);
 }
 
+void AbiBridge::set_dylib_loader(GuestDylibLoader loader) {
+    impl_->dylib_loader = std::move(loader);
+}
+
+void AbiBridge::set_guest_export_lookup(GuestExportLookup lookup) {
+    impl_->guest_export_lookup = std::move(lookup);
+}
+
+void AbiBridge::register_loaded_image(const LoadedImage& img) {
+    // 1. Unique all __DATA,__objc_selrefs slots via native sel_registerName()
+    for (const auto& [va, sz] : img.objc_selrefs_sections) {
+        auto* slots = reinterpret_cast<uint64_t*>(va);
+        const size_t cnt = sz / sizeof(uint64_t);
+        for (size_t i = 0; i < cnt; ++i) {
+            if (slots[i] != 0) {
+                const char* sname = reinterpret_cast<const char*>(slots[i]);
+                slots[i] = reinterpret_cast<uint64_t>(sel_registerName(sname));
+            }
+        }
+    }
+
+    // 2. Register guest Objective-C classes from __objc_classlist
+    for (const auto& [va, sz] : img.objc_classlist_sections) {
+        const auto* cls_ptrs = reinterpret_cast<const uint64_t*>(va);
+        const size_t cnt = sz / sizeof(uint64_t);
+        for (size_t i = 0; i < cnt; ++i) {
+            const uint64_t guest_cls_va = cls_ptrs[i];
+            if (guest_cls_va == 0) continue;
+            const auto* gc = reinterpret_cast<const GuestObjCClass*>(guest_cls_va);
+            const uint64_t ro_va = gc->data & ~7ULL;
+            if (ro_va == 0) continue;
+            const auto* ro = reinterpret_cast<const GuestObjCClassRO*>(ro_va);
+            if (ro->name == 0) continue;
+            const char* cname = reinterpret_cast<const char*>(ro->name);
+            Class host_cls = objc_lookUpClass(cname);
+            if (host_cls == Nil) {
+                Class super_cls = (gc->superclass != 0)
+                                      ? (__bridge Class)reinterpret_cast<void*>(gc->superclass)
+                                      : [NSObject class];
+                host_cls = objc_allocateClassPair(super_cls, cname, 0);
+                if (host_cls != Nil) {
+                    if (ro->baseMethods >= img.vm_base + img.slide + 0x100ULL) {
+                        const auto* ml = reinterpret_cast<const GuestObjCMethodList*>(ro->baseMethods);
+                        const uint32_t esize = ml->entsizeAndFlags & 0xFFFFu & ~3u;
+                        if (esize == sizeof(GuestObjCMethod)) {
+                            const auto* methods = reinterpret_cast<const GuestObjCMethod*>(ml + 1);
+                            for (uint32_t m = 0; m < ml->count; ++m) {
+                                if (methods[m].name == 0 || methods[m].types == 0 || methods[m].imp == 0) continue;
+                                const char* mname = reinterpret_cast<const char*>(methods[m].name);
+                                const char* mtypes = reinterpret_cast<const char*>(methods[m].types);
+                                ObjCParsedSig sig{};
+                                parse_objc_type_encoding(mtypes, sig);
+                                void* tramp = impl_->get_or_create_reverse_stub(
+                                    ReverseKind::ObjcImp, methods[m].imp, &sig);
+                                if (tramp != nullptr) {
+                                    class_addMethod(host_cls, sel_registerName(mname),
+                                                    reinterpret_cast<IMP>(tramp), mtypes);
+                                }
+                            }
+                        }
+                    }
+                    objc_registerClassPair(host_cls);
+                }
+            }
+            if (host_cls != Nil) {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                impl_->guest_objc_classes[guest_cls_va] = (__bridge void*)host_cls;
+            }
+        }
+    }
+}
+
 void AbiBridge::set_program_context(const LoadedProgram* prog, const std::string& guest_exe_path) {
     impl_->program = prog;
     impl_->guest_exe_path = guest_exe_path;
     if (prog == nullptr) return;
 
     for (const auto& img : prog->images) {
-        // 1. Unique all __DATA,__objc_selrefs slots via native sel_registerName()
-        for (const auto& [va, sz] : img.objc_selrefs_sections) {
-            auto* slots = reinterpret_cast<uint64_t*>(va);
-            const size_t cnt = sz / sizeof(uint64_t);
-            for (size_t i = 0; i < cnt; ++i) {
-                if (slots[i] != 0) {
-                    const char* sname = reinterpret_cast<const char*>(slots[i]);
-                    slots[i] = reinterpret_cast<uint64_t>(sel_registerName(sname));
-                }
-            }
-        }
-
-        // 2. Register guest Objective-C classes from __objc_classlist
-        for (const auto& [va, sz] : img.objc_classlist_sections) {
-            const auto* cls_ptrs = reinterpret_cast<const uint64_t*>(va);
-            const size_t cnt = sz / sizeof(uint64_t);
-            for (size_t i = 0; i < cnt; ++i) {
-                const uint64_t guest_cls_va = cls_ptrs[i];
-                if (guest_cls_va == 0) continue;
-                const auto* gc = reinterpret_cast<const GuestObjCClass*>(guest_cls_va);
-                const uint64_t ro_va = gc->data & ~7ULL;
-                if (ro_va == 0) continue;
-                const auto* ro = reinterpret_cast<const GuestObjCClassRO*>(ro_va);
-                if (ro->name == 0) continue;
-                const char* cname = reinterpret_cast<const char*>(ro->name);
-                Class host_cls = objc_lookUpClass(cname);
-                if (host_cls == Nil) {
-                    Class super_cls = (gc->superclass != 0)
-                                          ? (__bridge Class)reinterpret_cast<void*>(gc->superclass)
-                                          : [NSObject class];
-                    host_cls = objc_allocateClassPair(super_cls, cname, 0);
-                    if (host_cls != Nil) {
-                        if (ro->baseMethods >= img.vm_base + img.slide + 0x100ULL) {
-                            const auto* ml = reinterpret_cast<const GuestObjCMethodList*>(ro->baseMethods);
-                            const uint32_t esize = ml->entsizeAndFlags & 0xFFFFu & ~3u;
-                            if (esize == sizeof(GuestObjCMethod)) {
-                                const auto* methods = reinterpret_cast<const GuestObjCMethod*>(ml + 1);
-                                for (uint32_t m = 0; m < ml->count; ++m) {
-                                    if (methods[m].name == 0 || methods[m].types == 0 || methods[m].imp == 0) continue;
-                                    const char* mname = reinterpret_cast<const char*>(methods[m].name);
-                                    const char* mtypes = reinterpret_cast<const char*>(methods[m].types);
-                                    ObjCParsedSig sig{};
-                                    parse_objc_type_encoding(mtypes, sig);
-                                    void* tramp = impl_->get_or_create_reverse_stub(
-                                        ReverseKind::ObjcImp, methods[m].imp, &sig);
-                                    if (tramp != nullptr) {
-                                        class_addMethod(host_cls, sel_registerName(mname),
-                                                        reinterpret_cast<IMP>(tramp), mtypes);
-                                    }
-                                }
-                            }
-                        }
-                        objc_registerClassPair(host_cls);
-                    }
-                }
-                if (host_cls != Nil) {
-                    std::lock_guard<std::mutex> lk(impl_->mu);
-                    impl_->guest_objc_classes[guest_cls_va] = (__bridge void*)host_cls;
-                }
-            }
-        }
+        register_loaded_image(img);
     }
 }
 
+uint64_t AbiBridge::Impl::register_resolved_fn_locked(
+    const std::string& key, SpecialKind kind, void* host_fn, const SdkThunkDesc* sdk) {
+    if (auto it = sym_to_va.find(key); it != sym_to_va.end()) {
+        return it->second;
+    }
+    ThunkEntry te{};
+    te.name = key;
+    te.kind = kind;
+    te.host_fn = host_fn;
+    te.sdk = sdk;
+    const uint64_t va = AbiBridge::kThunkBase + static_cast<uint64_t>(thunks.size()) * AbiBridge::kThunkStride;
+    thunks.push_back(std::move(te));
+    sym_to_va[key] = va;
+    return va;
+}
+
 uint64_t AbiBridge::resolve_symbol(std::string_view name, bool is_weak) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->resolve_symbol_locked(name, is_weak);
+}
+
+uint64_t AbiBridge::Impl::resolve_symbol_locked(std::string_view name, bool is_weak) {
     (void)is_weak;
     // 1. Direct data symbol binding (never wrap in a function thunk)
     if (is_known_data_symbol(name)) {
@@ -591,16 +824,22 @@ uint64_t AbiBridge::resolve_symbol(std::string_view name, bool is_weak) {
         }
         std::string lookup = (!name.empty() && name[0] == '_') ? std::string(name.substr(1)) : std::string(name);
         void* sym = dlsym(RTLD_DEFAULT, lookup.c_str());
+        if (sym == nullptr) {
+            std::string stripped = std::string(strip_abi_suffix(lookup));
+            if (stripped != lookup) {
+                sym = dlsym(RTLD_DEFAULT, stripped.c_str());
+            }
+        }
         return reinterpret_cast<uint64_t>(sym);
     }
 
-    std::lock_guard<std::mutex> lk(impl_->mu);
     std::string key(name);
-    if (auto it = impl_->sym_to_va.find(key); it != impl_->sym_to_va.end()) {
+    if (auto it = sym_to_va.find(key); it != sym_to_va.end()) {
         return it->second;
     }
 
-    Impl::ThunkEntry te{};
+    const std::string_view base_name = strip_abi_suffix(name);
+    ThunkEntry te{};
     te.name = key;
 
     if (name == "__tlv_bootstrap" || name == "___tlv_bootstrap") {
@@ -609,104 +848,181 @@ uint64_t AbiBridge::resolve_symbol(std::string_view name, bool is_weak) {
         te.kind = SpecialKind::DyldStubBinder;
     } else if (name == "___stack_chk_fail") {
         te.kind = SpecialKind::StackChkFail;
-    } else if (name == "_exit" || name == "__exit") {
+    } else if (name == "____chkstk_darwin" || name == "___chkstk_darwin") {
+        te.kind = SpecialKind::ChkstkDarwin;
+    } else if (base_name == "_exit" || base_name == "__exit") {
         te.kind = SpecialKind::Exit;
-    } else if (name == "_pthread_create") {
+    } else if (base_name == "_pthread_create") {
         te.kind = SpecialKind::PthreadCreate;
-    } else if (name == "_pthread_exit") {
+    } else if (base_name == "_pthread_exit") {
         te.kind = SpecialKind::PthreadExit;
-    } else if (name == "_printf") {
+    } else if (base_name == "_dlopen") {
+        te.kind = SpecialKind::DlOpen;
+    } else if (base_name == "_dlsym") {
+        te.kind = SpecialKind::DlSym;
+    } else if (base_name == "_dlclose") {
+        te.kind = SpecialKind::DlClose;
+    } else if (base_name == "_dlerror") {
+        te.kind = SpecialKind::DlError;
+    } else if (base_name == "_printf") {
         te.kind = SpecialKind::Printf;
         te.host_fn = reinterpret_cast<void*>(&std::printf);
-    } else if (name == "_fprintf") {
+    } else if (base_name == "_fprintf") {
         te.kind = SpecialKind::Fprintf;
         te.host_fn = reinterpret_cast<void*>(&std::fprintf);
-    } else if (name == "_sprintf") {
+    } else if (base_name == "_sprintf") {
         te.kind = SpecialKind::Sprintf;
         te.host_fn = dlsym(RTLD_DEFAULT, "sprintf");
-    } else if (name == "_snprintf") {
+    } else if (base_name == "_snprintf") {
         te.kind = SpecialKind::Snprintf;
         te.host_fn = reinterpret_cast<void*>(&std::snprintf);
-    } else if (name == "_qsort") {
+    } else if (base_name == "___sprintf_chk") {
+        te.kind = SpecialKind::SprintfChk;
+        te.host_fn = dlsym(RTLD_DEFAULT, "__sprintf_chk");
+    } else if (base_name == "___snprintf_chk") {
+        te.kind = SpecialKind::SnprintfChk;
+        te.host_fn = dlsym(RTLD_DEFAULT, "__snprintf_chk");
+    } else if (base_name == "___printf_chk") {
+        te.kind = SpecialKind::PrintfChk;
+        te.host_fn = dlsym(RTLD_DEFAULT, "__printf_chk");
+    } else if (base_name == "___fprintf_chk") {
+        te.kind = SpecialKind::FprintfChk;
+        te.host_fn = dlsym(RTLD_DEFAULT, "__fprintf_chk");
+    } else if (base_name == "_asprintf") {
+        te.kind = SpecialKind::Asprintf;
+        te.host_fn = dlsym(RTLD_DEFAULT, "asprintf");
+    } else if (base_name == "_err") {
+        te.kind = SpecialKind::Err;
+        te.host_fn = reinterpret_cast<void*>(&err);
+    } else if (base_name == "_errx") {
+        te.kind = SpecialKind::Errx;
+        te.host_fn = reinterpret_cast<void*>(&errx);
+    } else if (base_name == "_errc") {
+        te.kind = SpecialKind::Errc;
+        te.host_fn = reinterpret_cast<void*>(&errc);
+    } else if (base_name == "_warn") {
+        te.kind = SpecialKind::Warn;
+        te.host_fn = reinterpret_cast<void*>(&warn);
+    } else if (base_name == "_warnx") {
+        te.kind = SpecialKind::Warnx;
+        te.host_fn = reinterpret_cast<void*>(&warnx);
+    } else if (base_name == "_warnc") {
+        te.kind = SpecialKind::Warnc;
+        te.host_fn = reinterpret_cast<void*>(&warnc);
+    } else if (base_name == "_sscanf") {
+        te.kind = SpecialKind::Sscanf;
+        te.host_fn = reinterpret_cast<void*>(&std::sscanf);
+    } else if (base_name == "_open") {
+        te.kind = SpecialKind::OpenVariadic;
+        std::string lookup = (!name.empty() && name[0] == '_') ? std::string(name.substr(1)) : key;
+        te.host_fn = dlsym(RTLD_DEFAULT, lookup.c_str());
+        if (!te.host_fn) te.host_fn = dlsym(RTLD_DEFAULT, "open");
+    } else if (base_name == "_fcntl") {
+        te.kind = SpecialKind::FcntlVariadic;
+        std::string lookup = (!name.empty() && name[0] == '_') ? std::string(name.substr(1)) : key;
+        te.host_fn = dlsym(RTLD_DEFAULT, lookup.c_str());
+        if (!te.host_fn) te.host_fn = dlsym(RTLD_DEFAULT, "fcntl");
+    } else if (base_name == "_ioctl") {
+        te.kind = SpecialKind::IoctlVariadic;
+        te.host_fn = dlsym(RTLD_DEFAULT, "ioctl");
+    } else if (base_name == "_qsort") {
         te.kind = SpecialKind::Qsort;
         te.host_fn = reinterpret_cast<void*>(&std::qsort);
-    } else if (name == "_dispatch_sync") {
+    } else if (base_name == "_mergesort") {
+        te.kind = SpecialKind::Mergesort;
+        te.host_fn = dlsym(RTLD_DEFAULT, "mergesort");
+    } else if (base_name == "_heapsort") {
+        te.kind = SpecialKind::Heapsort;
+        te.host_fn = dlsym(RTLD_DEFAULT, "heapsort");
+    } else if (base_name == "_dispatch_sync") {
         te.kind = SpecialKind::DispatchSync;
         te.host_fn = reinterpret_cast<void*>(&dispatch_sync);
-    } else if (name == "_dispatch_async") {
+    } else if (base_name == "_dispatch_async") {
         te.kind = SpecialKind::DispatchAsync;
         te.host_fn = reinterpret_cast<void*>(&dispatch_async);
-    } else if (name == "__Block_copy") {
+    } else if (base_name == "__Block_copy") {
         te.kind = SpecialKind::BlockCopy;
         te.host_fn = dlsym(RTLD_DEFAULT, "_Block_copy");
-    } else if (name == "__Block_release") {
+    } else if (base_name == "__Block_release") {
         te.kind = SpecialKind::BlockRelease;
         te.host_fn = dlsym(RTLD_DEFAULT, "_Block_release");
-    } else if (name == "_objc_msgSend") {
+    } else if (base_name == "_objc_msgSend") {
         te.kind = SpecialKind::ObjcMsgSend;
         te.host_fn = reinterpret_cast<void*>(&objc_msgSend);
-    } else if (name == "_objc_msgSend_stret") {
+    } else if (base_name == "_objc_msgSend_stret") {
         te.kind = SpecialKind::ObjcMsgSendStret;
         te.host_fn = reinterpret_cast<void*>(&objc_msgSend);
-    } else if (name == "_objc_msgSend_fpret") {
+    } else if (base_name == "_objc_msgSend_fpret") {
         te.kind = SpecialKind::ObjcMsgSendFpret;
         te.host_fn = reinterpret_cast<void*>(&objc_msgSend);
-    } else if (name == "_objc_allocateClassPair") {
+    } else if (base_name == "_objc_allocateClassPair") {
         te.kind = SpecialKind::ObjcAllocateClassPair;
         te.host_fn = reinterpret_cast<void*>(&objc_allocateClassPair);
-    } else if (name == "_objc_registerClassPair") {
+    } else if (base_name == "_objc_registerClassPair") {
         te.kind = SpecialKind::ObjcRegisterClassPair;
         te.host_fn = reinterpret_cast<void*>(&objc_registerClassPair);
-    } else if (name == "_class_addMethod") {
+    } else if (base_name == "_class_addMethod") {
         te.kind = SpecialKind::ClassAddMethod;
         te.host_fn = reinterpret_cast<void*>(&class_addMethod);
-    } else if (name == "_objc_getClass") {
+    } else if (base_name == "_objc_getClass") {
         te.kind = SpecialKind::ObjcGetClass;
-    } else if (name == "_sel_registerName") {
+    } else if (base_name == "_sel_registerName") {
         te.kind = SpecialKind::SelRegisterName;
-    } else if (name == "_objc_alloc") {
+    } else if (base_name == "_objc_alloc") {
         te.kind = SpecialKind::ObjcAlloc;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_alloc");
-    } else if (name == "_objc_alloc_init") {
+    } else if (base_name == "_objc_alloc_init") {
         te.kind = SpecialKind::ObjcAllocInit;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_alloc_init");
-    } else if (name == "_objc_opt_new") {
+    } else if (base_name == "_objc_opt_new") {
         te.kind = SpecialKind::ObjcOptNew;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_opt_new");
-    } else if (name == "_objc_retain") {
+    } else if (base_name == "_objc_retain") {
         te.kind = SpecialKind::ObjcRetain;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_retain");
-    } else if (name == "_objc_release") {
+    } else if (base_name == "_objc_release") {
         te.kind = SpecialKind::ObjcRelease;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_release");
-    } else if (name == "_objc_autoreleasePoolPush") {
+    } else if (base_name == "_objc_autoreleasePoolPush") {
         te.kind = SpecialKind::ObjcAutoreleasePoolPush;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
-    } else if (name == "_objc_autoreleasePoolPop") {
+    } else if (base_name == "_objc_autoreleasePoolPop") {
         te.kind = SpecialKind::ObjcAutoreleasePoolPop;
         te.host_fn = dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPop");
-    } else if (name == "_posix_spawn") {
+    } else if (base_name == "_posix_spawn") {
         te.kind = SpecialKind::PosixSpawn;
-    } else if (name == "_posix_spawnp") {
+    } else if (base_name == "_posix_spawnp") {
         te.kind = SpecialKind::PosixSpawnp;
-    } else if (name == "_execve") {
+    } else if (base_name == "_execve") {
         te.kind = SpecialKind::Execve;
-    } else if (name == "_CFBundleGetMainBundle") {
+    } else if (base_name == "_CFBundleGetMainBundle") {
         te.kind = SpecialKind::CFBundleGetMainBundle;
     } else {
         std::string lookup = (!name.empty() && name[0] == '_') ? std::string(name.substr(1)) : key;
         void* sym = dlsym(RTLD_DEFAULT, lookup.c_str());
         if (sym == nullptr) {
+            std::string stripped = std::string(strip_abi_suffix(lookup));
+            if (stripped != lookup) {
+                sym = dlsym(RTLD_DEFAULT, stripped.c_str());
+            }
+        }
+        if (sym == nullptr) {
             return 0ULL;
+        }
+        if (is_host_data_pointer(sym)) {
+            return reinterpret_cast<uint64_t>(sym);
         }
         te.host_fn = sym;
         te.sdk = lookup_sdk_desc(name);
+        if (te.sdk == nullptr && base_name != name) {
+            te.sdk = lookup_sdk_desc(base_name);
+        }
         te.kind = (te.sdk != nullptr) ? SpecialKind::SdkTable : SpecialKind::GenericDlSym;
     }
 
-    const uint64_t va = kThunkBase + static_cast<uint64_t>(impl_->thunks.size()) * kThunkStride;
-    impl_->thunks.push_back(std::move(te));
-    impl_->sym_to_va[key] = va;
+    const uint64_t va = kThunkBase + static_cast<uint64_t>(thunks.size()) * kThunkStride;
+    thunks.push_back(std::move(te));
+    sym_to_va[key] = va;
     return va;
 }
 
@@ -765,6 +1081,47 @@ void collect_printf_varargs(
             conv == 'g' || conv == 'G' || conv == 'a' || conv == 'A') {
             out_var_words.push_back(next_fp());
         } else {
+            out_var_words.push_back(next_gp());
+        }
+    }
+}
+
+void collect_scanf_varargs(
+    const char* fmt,
+    const core::CPUState& st,
+    int gp_idx,
+    const uint64_t* guest_stack,
+    int& stack_idx,
+    std::vector<uint64_t>& out_var_words) {
+    static constexpr core::X86Reg kGpRegs[6] = {
+        core::X86Reg::RDI, core::X86Reg::RSI, core::X86Reg::RDX,
+        core::X86Reg::RCX, core::X86Reg::R8, core::X86Reg::R9,
+    };
+    auto next_gp = [&]() -> uint64_t {
+        if (gp_idx < 6) return st.gpr[static_cast<uint8_t>(kGpRegs[gp_idx++])];
+        return guest_stack[stack_idx++];
+    };
+    if (!fmt) return;
+    for (const char* p = fmt; *p != '\0'; ++p) {
+        if (*p != '%') continue;
+        ++p;
+        if (*p == '%') continue;
+        bool suppressed = false;
+        if (*p == '*') {
+            suppressed = true;
+            ++p;
+        }
+        while (std::isdigit(static_cast<unsigned char>(*p))) ++p;
+        while (*p == 'h' || *p == 'l' || *p == 'j' || *p == 'z' || *p == 't' || *p == 'L') ++p;
+        if (!*p) break;
+        if (*p == '[') {
+            ++p;
+            if (*p == '^') ++p;
+            if (*p == ']') ++p;
+            while (*p && *p != ']') ++p;
+            if (!*p) break;
+        }
+        if (!suppressed) {
             out_var_words.push_back(next_gp());
         }
     }
@@ -937,6 +1294,7 @@ void AbiBridge::Impl::dispatch_objc(core::CPUState& st, bool is_stret, void* sen
     uint64_t xregs[8]{};
     double dregs[8]{};
     std::vector<uint64_t> stack_words;
+    std::array<std::vector<uint64_t>, 10> indirect_bufs;
     xregs[0] = reinterpret_cast<uint64_t>((__bridge void*)receiver);
     xregs[1] = reinterpret_cast<uint64_t>(sel);
 
@@ -975,6 +1333,21 @@ void AbiBridge::Impl::dispatch_objc(core::CPUState& st, bool is_stret, void* sen
                 if (ad < 8) dregs[ad++] = dv;
                 else stack_words.push_back(guest_stack[gst_stk - 1]);
             }
+        } else if (cls_arg == SdkArgClass::Pair64) {
+            for (int k = 0; k < 2; ++k) {
+                uint64_t v = (gp_in < 6) ? st.gpr[static_cast<uint8_t>(kGpRegs[gp_in++])] : guest_stack[gst_stk++];
+                if (ax < 8) xregs[ax++] = v;
+                else stack_words.push_back(v);
+            }
+        } else if (cls_arg == SdkArgClass::IndirectStruct) {
+            const size_t nwords = std::max<size_t>(1u, sig.arg_struct_words[i]);
+            indirect_bufs[i].resize(nwords);
+            for (size_t k = 0; k < nwords; ++k) {
+                indirect_bufs[i][k] = guest_stack[gst_stk++];
+            }
+            const uint64_t ptr = reinterpret_cast<uint64_t>(indirect_bufs[i].data());
+            if (ax < 8) xregs[ax++] = ptr;
+            else stack_words.push_back(ptr);
         } else {
             uint64_t v = (gp_in < 6) ? st.gpr[static_cast<uint8_t>(kGpRegs[gp_in++])] : guest_stack[gst_stk++];
             if (ax < 8) xregs[ax++] = v;
@@ -1069,10 +1442,211 @@ bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
         break;
     case SpecialKind::StackChkFail:
         std::abort();
+    case SpecialKind::ChkstkDarwin:
+        break;
     case SpecialKind::Exit:
         state.exit_reason = core::ExitReason::Returned;
         state.exit_aux = rdi;
         return false;
+    case SpecialKind::DlOpen: {
+        const char* path = reinterpret_cast<const char*>(rdi);
+        const int mode = static_cast<int>(rsi);
+        if (path == nullptr || path[0] == '\0') {
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = Impl::kGuestDlHandleSelf;
+            break;
+        }
+        std::string spath(path);
+        const bool is_sys = spath.starts_with("/usr/lib/") || spath.starts_with("/System/Library/");
+        const auto arch = is_sys ? MachOLoader::BinaryArch::Arm64Native : MachOLoader::inspect_binary_arch(spath);
+        if (!is_sys && (arch == MachOLoader::BinaryArch::X86_64Only || arch == MachOLoader::BinaryArch::FatWithArm64) &&
+            impl_->dylib_loader) {
+            size_t img_idx = 0;
+            std::string err_msg;
+            if (impl_->dylib_loader(spath, img_idx, err_msg)) {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                uint64_t found_handle = 0;
+                for (auto& gh : impl_->guest_dl_handles) {
+                    if (gh.image_index == img_idx && gh.refcount > 0) {
+                        ++gh.refcount;
+                        found_handle = gh.handle;
+                        break;
+                    }
+                }
+                if (found_handle == 0) {
+                    const uint64_t hval = Impl::kGuestDlHandleBase + 1u + impl_->guest_dl_handles.size();
+                    impl_->guest_dl_handles.push_back(Impl::GuestDlHandle{hval, spath, img_idx, 1u});
+                    found_handle = hval;
+                }
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = found_handle;
+                break;
+            }
+            impl_->set_dlerror(std::move(err_msg));
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+            break;
+        }
+        (void)dlerror();
+        void* h = dlopen(path, mode);
+        if (h == nullptr) {
+            const char* e = dlerror();
+            impl_->set_dlerror(e ? e : ("dlopen failed: " + spath));
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            ++impl_->host_dl_handles[h];
+        }
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = reinterpret_cast<uint64_t>(h);
+        break;
+    }
+    case SpecialKind::DlSym: {
+        const char* sname = reinterpret_cast<const char*>(rsi);
+        if (sname == nullptr || sname[0] == '\0') {
+            impl_->set_dlerror("dlsym called with null or empty symbol");
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+            break;
+        }
+        std::string sym_str(sname);
+        auto is_pseudo_handle = [](uint64_t hv) -> bool {
+            return hv == Impl::kGuestDlHandleSelf ||
+                   hv == reinterpret_cast<uint64_t>(RTLD_DEFAULT) ||
+                   hv == reinterpret_cast<uint64_t>(RTLD_NEXT) ||
+                   hv == reinterpret_cast<uint64_t>(RTLD_SELF) ||
+                   hv == reinterpret_cast<uint64_t>(RTLD_MAIN_ONLY);
+        };
+        if (is_pseudo_handle(rdi)) {
+            uint64_t gva = 0;
+            if (impl_->guest_export_lookup) {
+                gva = impl_->guest_export_lookup(sym_str, 0u, true);
+            } else if (impl_->program != nullptr) {
+                for (const auto& img : impl_->program->images) {
+                    gva = MachOLoader::lookup_export(img, sym_str);
+                    if (gva != 0) break;
+                }
+            }
+            if (gva != 0) {
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = gva;
+                break;
+            }
+            std::string usym = (sym_str[0] == '_') ? sym_str : ("_" + sym_str);
+            uint64_t host_va = resolve_symbol(usym, false);
+            if (host_va == 0 && usym != sym_str) {
+                host_va = resolve_symbol(sym_str, false);
+            }
+            if (host_va == 0) {
+                impl_->set_dlerror("dlsym symbol not found: " + sym_str);
+            }
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = host_va;
+            break;
+        }
+        if (rdi > Impl::kGuestDlHandleBase && rdi < Impl::kGuestDlHandleLimit) {
+            size_t target_idx = SIZE_MAX;
+            {
+                std::lock_guard<std::mutex> lk(impl_->mu);
+                const size_t slot = static_cast<size_t>(rdi - Impl::kGuestDlHandleBase - 1u);
+                if (slot < impl_->guest_dl_handles.size() && impl_->guest_dl_handles[slot].refcount > 0) {
+                    target_idx = impl_->guest_dl_handles[slot].image_index;
+                }
+            }
+            if (target_idx == SIZE_MAX) {
+                impl_->set_dlerror("dlsym called on invalid or closed handle");
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+                break;
+            }
+            uint64_t gva = 0;
+            if (impl_->guest_export_lookup) {
+                gva = impl_->guest_export_lookup(sym_str, target_idx, false);
+            } else if (impl_->program != nullptr && target_idx < impl_->program->images.size()) {
+                gva = MachOLoader::lookup_export(impl_->program->images[target_idx], sym_str);
+            }
+            if (gva == 0) {
+                impl_->set_dlerror("dlsym symbol not found in guest dylib: " + sym_str);
+            }
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = gva;
+            break;
+        }
+        (void)dlerror();
+        void* sym = dlsym(reinterpret_cast<void*>(rdi), sym_str.c_str());
+        if (sym == nullptr) {
+            std::string stripped(strip_abi_suffix(sym_str));
+            if (stripped != sym_str) {
+                sym = dlsym(reinterpret_cast<void*>(rdi), stripped.c_str());
+            }
+        }
+        if (sym == nullptr) {
+            const char* e = dlerror();
+            impl_->set_dlerror(e ? e : ("dlsym symbol not found: " + sym_str));
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+            break;
+        }
+        if (is_host_data_pointer(sym)) {
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = reinterpret_cast<uint64_t>(sym);
+            break;
+        }
+        std::string usym = (sym_str[0] == '_') ? sym_str : ("_" + sym_str);
+        uint64_t va = 0;
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            va = impl_->resolve_symbol_locked(usym, false);
+            if (va == 0) {
+                const SdkThunkDesc* sdk = lookup_sdk_desc(usym);
+                if (sdk == nullptr) {
+                    std::string stripped = std::string(strip_abi_suffix(usym));
+                    if (stripped != usym) sdk = lookup_sdk_desc(stripped);
+                }
+                va = impl_->register_resolved_fn_locked(
+                    usym, sdk != nullptr ? SpecialKind::SdkTable : SpecialKind::GenericDlSym, sym, sdk);
+            }
+        }
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = va;
+        break;
+    }
+    case SpecialKind::DlClose: {
+        if (rdi == Impl::kGuestDlHandleSelf) {
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+            break;
+        }
+        if (rdi > Impl::kGuestDlHandleBase && rdi < Impl::kGuestDlHandleLimit) {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            const size_t slot = static_cast<size_t>(rdi - Impl::kGuestDlHandleBase - 1u);
+            if (slot < impl_->guest_dl_handles.size() && impl_->guest_dl_handles[slot].refcount > 0) {
+                --impl_->guest_dl_handles[slot].refcount;
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+            } else {
+                impl_->last_dlerror = "dlclose: invalid handle";
+                state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = static_cast<uint64_t>(-1);
+            }
+            break;
+        }
+        void* h = reinterpret_cast<void*>(rdi);
+        {
+            std::lock_guard<std::mutex> lk(impl_->mu);
+            auto it = impl_->host_dl_handles.find(h);
+            if (it != impl_->host_dl_handles.end()) {
+                if (it->second > 1u) --it->second;
+                else impl_->host_dl_handles.erase(it);
+            }
+        }
+        const int rc = dlclose(h);
+        if (rc != 0) {
+            const char* e = dlerror();
+            impl_->set_dlerror(e ? e : "dlclose failed");
+        }
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = static_cast<uint64_t>(rc);
+        break;
+    }
+    case SpecialKind::DlError: {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        if (impl_->last_dlerror.empty()) {
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = 0ULL;
+        } else {
+            impl_->dlerror_buf = std::move(impl_->last_dlerror);
+            impl_->last_dlerror.clear();
+            state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] =
+                reinterpret_cast<uint64_t>(impl_->dlerror_buf.c_str());
+        }
+        break;
+    }
     case SpecialKind::PthreadCreate: {
         if (impl_->on_concurrency) impl_->on_concurrency();
         if (!impl_->thread_spawner) {
@@ -1099,25 +1673,83 @@ bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
     case SpecialKind::Printf:
     case SpecialKind::Fprintf:
     case SpecialKind::Sprintf:
-    case SpecialKind::Snprintf: {
+    case SpecialKind::Snprintf:
+    case SpecialKind::SprintfChk:
+    case SpecialKind::SnprintfChk:
+    case SpecialKind::PrintfChk:
+    case SpecialKind::FprintfChk:
+    case SpecialKind::Asprintf:
+    case SpecialKind::Err:
+    case SpecialKind::Errx:
+    case SpecialKind::Errc:
+    case SpecialKind::Warn:
+    case SpecialKind::Warnx:
+    case SpecialKind::Warnc: {
         const uint64_t* gst_stk = reinterpret_cast<const uint64_t*>(rsp + 8u);
         int gst_stk_idx = 0;
         std::vector<uint64_t> var_words;
         uint64_t xregs[8]{};
         double dregs[8]{};
-        if (entry.kind == SpecialKind::Printf) {
+        const uint64_t r8 = state.gpr[static_cast<uint8_t>(core::X86Reg::R8)];
+        if (entry.kind == SpecialKind::Printf || entry.kind == SpecialKind::Warn || entry.kind == SpecialKind::Warnx) {
             xregs[0] = rdi;
             collect_printf_varargs(reinterpret_cast<const char*>(rdi), state, 1, 0, gst_stk, gst_stk_idx, var_words);
-        } else if (entry.kind == SpecialKind::Fprintf || entry.kind == SpecialKind::Sprintf) {
+        } else if (entry.kind == SpecialKind::Fprintf || entry.kind == SpecialKind::Sprintf ||
+                   entry.kind == SpecialKind::PrintfChk || entry.kind == SpecialKind::Asprintf ||
+                   entry.kind == SpecialKind::Err || entry.kind == SpecialKind::Errx ||
+                   entry.kind == SpecialKind::Warnc) {
             xregs[0] = rdi;
             xregs[1] = rsi;
             collect_printf_varargs(reinterpret_cast<const char*>(rsi), state, 2, 0, gst_stk, gst_stk_idx, var_words);
-        } else {
+        } else if (entry.kind == SpecialKind::Snprintf || entry.kind == SpecialKind::FprintfChk ||
+                   entry.kind == SpecialKind::Errc) {
             xregs[0] = rdi;
             xregs[1] = rsi;
             xregs[2] = rdx;
             collect_printf_varargs(reinterpret_cast<const char*>(rdx), state, 3, 0, gst_stk, gst_stk_idx, var_words);
+        } else if (entry.kind == SpecialKind::SprintfChk) {
+            xregs[0] = rdi;
+            xregs[1] = rsi;
+            xregs[2] = rdx;
+            xregs[3] = rcx;
+            collect_printf_varargs(reinterpret_cast<const char*>(rcx), state, 4, 0, gst_stk, gst_stk_idx, var_words);
+        } else {  // SnprintfChk
+            xregs[0] = rdi;
+            xregs[1] = rsi;
+            xregs[2] = rdx;
+            xregs[3] = rcx;
+            xregs[4] = r8;
+            collect_printf_varargs(reinterpret_cast<const char*>(r8), state, 5, 0, gst_stk, gst_stk_idx, var_words);
         }
+        uint64_t extra[5]{};
+        uint64_t ret = openrosetta_call_arm64_c(
+            entry.host_fn, xregs, dregs, var_words.data(), var_words.size(), extra);
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = ret;
+        break;
+    }
+    case SpecialKind::Sscanf: {
+        const uint64_t* gst_stk = reinterpret_cast<const uint64_t*>(rsp + 8u);
+        int gst_stk_idx = 0;
+        std::vector<uint64_t> var_words;
+        uint64_t xregs[8]{};
+        double dregs[8]{};
+        xregs[0] = rdi;
+        xregs[1] = rsi;
+        collect_scanf_varargs(reinterpret_cast<const char*>(rsi), state, 2, gst_stk, gst_stk_idx, var_words);
+        uint64_t extra[5]{};
+        uint64_t ret = openrosetta_call_arm64_c(
+            entry.host_fn, xregs, dregs, var_words.data(), var_words.size(), extra);
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = ret;
+        break;
+    }
+    case SpecialKind::OpenVariadic:
+    case SpecialKind::FcntlVariadic:
+    case SpecialKind::IoctlVariadic: {
+        uint64_t xregs[8]{};
+        double dregs[8]{};
+        xregs[0] = rdi;
+        xregs[1] = rsi;
+        std::vector<uint64_t> var_words{rdx};
         uint64_t extra[5]{};
         uint64_t ret = openrosetta_call_arm64_c(
             entry.host_fn, xregs, dregs, var_words.data(), var_words.size(), extra);
@@ -1128,6 +1760,16 @@ bool AbiBridge::dispatch_thunk(uint64_t thunk_va, core::CPUState& state) {
         void* cmp_tramp = impl_->get_or_create_reverse_stub(ReverseKind::QsortCmp, rcx);
         std::qsort(reinterpret_cast<void*>(rdi), static_cast<size_t>(rsi),
                    static_cast<size_t>(rdx), reinterpret_cast<int (*)(const void*, const void*)>(cmp_tramp));
+        break;
+    }
+    case SpecialKind::Mergesort:
+    case SpecialKind::Heapsort: {
+        void* cmp_tramp = impl_->get_or_create_reverse_stub(ReverseKind::QsortCmp, rcx);
+        auto fn = reinterpret_cast<int (*)(void*, size_t, size_t, int (*)(const void*, const void*))>(entry.host_fn);
+        const int rc = fn ? fn(reinterpret_cast<void*>(rdi), static_cast<size_t>(rsi),
+                               static_cast<size_t>(rdx), reinterpret_cast<int (*)(const void*, const void*)>(cmp_tramp))
+                          : -1;
+        state.gpr[static_cast<uint8_t>(core::X86Reg::RAX)] = static_cast<uint64_t>(rc);
         break;
     }
     case SpecialKind::DispatchSync: {

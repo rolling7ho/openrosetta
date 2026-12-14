@@ -95,6 +95,59 @@ MacOSRuntime::MacOSRuntime(RuntimeConfig cfg)
         [this](uint64_t start_rip, uint64_t arg, uint64_t custom_stack, uint64_t custom_gs) {
             return this->run_guest_thread(start_rip, arg, custom_stack, custom_gs);
         });
+    abi_.set_dylib_loader(
+        [this](const std::string& path, size_t& out_image_idx, std::string& out_err) -> bool {
+            size_t first_new = 0;
+            LoadError err = LoadError::None;
+            std::vector<uint64_t> pending_inits;
+            {
+                std::unique_lock<std::shared_mutex> lk(program_mu_);
+                if (!MachOLoader::load_dylib(
+                        path,
+                        [this](std::string_view name, bool is_weak) {
+                            return abi_.resolve_symbol(name, is_weak);
+                        },
+                        program_,
+                        first_new,
+                        out_image_idx,
+                        err,
+                        out_err)) {
+                    return false;
+                }
+                for (size_t k = program_.images.size(); k-- > first_new;) {
+                    abi_.register_loaded_image(program_.images[k]);
+                    for (uint64_t fn : program_.images[k].init_funcs) {
+                        if (fn != 0) pending_inits.push_back(fn);
+                    }
+                }
+            }
+            if (!pending_inits.empty()) {
+                uint8_t* gs_page = alloc_thread_gs_page();
+                core::CPUState init_st{};
+                init_st.rflags = core::rflags::RESERVED1 | core::rflags::IF;
+                init_st.mxcsr = 0x1F80u;
+                init_st.host_commpage = syscalls_.host_commpage_addr();
+                init_st.gs_base = reinterpret_cast<uint64_t>(gs_page);
+                for (uint64_t fn : pending_inits) {
+                    call_guest(fn, init_st);
+                }
+                free_thread_gs_page(gs_page);
+            }
+            return true;
+        });
+    abi_.set_guest_export_lookup(
+        [this](std::string_view sym, size_t image_idx, bool search_all) -> uint64_t {
+            std::shared_lock<std::shared_mutex> lk(program_mu_);
+            if (search_all) {
+                for (const auto& img : program_.images) {
+                    uint64_t va = MachOLoader::lookup_export(img, sym);
+                    if (va != 0) return va;
+                }
+                return 0ULL;
+            }
+            if (image_idx >= program_.images.size()) return 0ULL;
+            return MachOLoader::lookup_export(program_.images[image_idx], sym);
+        });
     syscalls_.set_bsdthread_create_callback(
         [this](uint64_t func, uint64_t arg, uint64_t stack, uint64_t pthread_ptr) -> int64_t {
             auto* ctx = new BsdthreadLaunchCtx{this, func, arg, stack, pthread_ptr};
@@ -154,6 +207,7 @@ void MacOSRuntime::promote_to_strict_tso() {
 }
 
 bool MacOSRuntime::is_static_image_text(uint64_t rip) const {
+    std::shared_lock<std::shared_mutex> lk(program_mu_);
     for (const auto& img : program_.images) {
         if (rip >= img.text_low && rip < img.text_high) {
             return true;
@@ -169,6 +223,7 @@ core::ElisionConfig MacOSRuntime::make_elision_config(uint64_t rip) const {
     ecfg.elide_const_ro = true;
     ecfg.rewrite_special_pages = true;
 
+    std::shared_lock<std::shared_mutex> lk(program_mu_);
     for (const auto& img : program_.images) {
         if (rip >= img.text_low && rip < img.text_high) {
             ecfg.ro_low = img.ro_low;
@@ -315,7 +370,7 @@ bool MacOSRuntime::execute_loop(core::CPUState& state, uint64_t stop_rip) {
         if (AbiBridge::is_thunk_va(state.rip)) {
             stats_.thunks.fetch_add(1u, std::memory_order_relaxed);
             if (!abi_.dispatch_thunk(state.rip, state)) {
-                return false;
+                return state.exit_reason == core::ExitReason::Returned;
             }
             continue;
         }
