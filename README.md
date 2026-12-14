@@ -1,43 +1,53 @@
 # OpenRosetta
 
-OpenRosetta is a systems research project investigating a clean-room, open-source, entitlement-free, SIP-intact user-space replacement for Rosetta 2 on Apple Silicon macOS. It investigates a dual-personality architecture over one shared `x86` and `x86_64` to `arm64` translation core:
+OpenRosetta is a clean-room, entitlement-free, SIP-intact user-space `x86` and `x86_64` to `arm64` binary translation engine for Apple Silicon macOS across two runtime personalities over one shared translation core:
 
-- **Personality A (General-Purpose macOS `x86_64` Mach-O Replacement):** User-space `x86_64` Mach-O loader, Darwin syscall handling, and cross-architecture ABI thunking into native `arm64` macOS system frameworks for `x86_64` CLI binaries, dynamic libraries, and `.app` bundles.
-- **Personality B (Windows PE / Native `arm64` Wine Gaming Integration):** `x86` and `x86_64` Windows PE execution inside native `arm64`/`arm64ec` Wine (`../winecx`) paired with native `arm64`/`arm64ec` graphics layers (`../dxmt` `gmacmetal`, `KosmicKrisp`, and `MoltenVK`) for Gmac.
+- **Personality A (General-Purpose macOS `x86_64` Mach-O Host):** User-space `x86_64` Mach-O loader, dynamic `dlopen`/`dlsym`, Darwin syscall dispatch, offline `libclang` cross-architecture ABI thunking (`7,222` SDK thunks across C, POSIX, Foundation, AppKit, CoreGraphics, Metal, QuartzCore, IOKit, Security, CoreAudio, and `libdispatch`), Block/Objective-C/C++ exception bridging, and `openrosetta wrap <App.app>`.
+- **Personality B (Windows PE / Native `arm64` Wine Gaming Runtime):** `x86` (WoW64 PE32) and `x86_64` (PE32+) execution via `xtajit64.dll` and `xtajit.dll` inside unentitled native `arm64`/`arm64ec` Wine (`../winecx` worktree), entitlement-free `KUSER_SHARED_DATA` and `G32_BASE` virtualization, and native Metal graphics (`arm64ec` `gmacmetal` Direct3D 11/12 plus `KosmicKrisp` Vulkan 1.4).
 
-If empirical results satisfy the graduation criteria in [`docs/RESEARCH_CHARTER.md`](docs/RESEARCH_CHARTER.md), the research project will transition into an engineering project.
+## Project Status
 
-## Research Principles and Execution Cadence
+OpenRosetta formally satisfied all five graduation criteria defined in [`docs/RESEARCH_CHARTER.md`](docs/RESEARCH_CHARTER.md) Section 5 (see [`docs/STAGE_P5_GRADUATION_REVIEW.md`](docs/STAGE_P5_GRADUATION_REVIEW.md)) and is now in Engineering Phase 3 under [`docs/PHASE_3_PLAN.md`](docs/PHASE_3_PLAN.md). Sibling `../gmac` remains untouched until integration at the end of Phase 3C.
 
-- **Objective Decision Standard:** Every architectural, algorithmic, language, data-structure, and tooling decision is made because it is objectively best for the technical workload and constraints, never because an alternative is easier to implement or appears cleaner.
-- **Empirical Execution Cadence:** OpenRosetta follows the cadence: make it work, clean it up later. The objectively best architecture is selected from measured evidence, validated via focused empirical spikes and minimal working vertical slices, and refactored once end-to-end behavior is established.
-- **Preservation of Negative Results:** Disproven hypotheses and blocked approaches are recorded and retained permanently in `docs/experiments/` as research outputs.
+## Build and Verification
 
-## Current Status
+```sh
+# 1. Clean Release build and full CTest suite (28/28 suites)
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 
-**Feasibility and Preliminary Phase Complete (`Stage P1` through `Stage P4`).** All sixteen empirical studies (`EXP-001` through `EXP-016`), all six Architecture Decision Records (`ADR-001` through `ADR-006`), and the Stage P4 Research Gate Review ([`docs/STAGE_P4_GATE_REVIEW.md`](docs/STAGE_P4_GATE_REVIEW.md)) are complete with a **GO** decision to enter Prototype Phase 1A.
+# 2. ASan + UBSan Debug verification
+cmake -S . -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=Debug -DOPENROSETTA_ASAN=ON
+cmake --build build-asan
+ctest --test-dir build-asan --output-on-failure
+
+# 3. Clean-room Tier A provenance audit
+python3 tools/check_cleanroom.py core personality-macos personality-wine tests tools benchmarks
+```
+
+## CLI Usage (`openrosetta`)
+
+```sh
+# Run an unmodified x86_64 Mach-O binary directly
+./build/openrosetta /usr/bin/sed 's/foo/bar/'
+
+# Wrap an Intel .app bundle into a SIP-intact native arm64 .app bundle
+./build/openrosetta wrap /path/to/MyIntelApp.app --out /tmp/MyIntelApp-OpenRosetta.app
+
+# Package the 52-artifact Personality B Wine/Metal runtime bundle
+python3 tools/package_gmac_runtime.py --help
+```
 
 ## Repository Layout
 
 | Path | Role |
 |---|---|
-| [`AGENTS.md`](AGENTS.md) | Research governance, objective decision standard, clean-room boundary, and writing register. |
-| [`docs/RESEARCH_CHARTER.md`](docs/RESEARCH_CHARTER.md) | Problem statement, research questions (`RQ1` through `RQ9`), hypotheses, scope, and graduation criteria. |
-| [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) | Experimental protocol, environment manifest, statistical reporting, controls, and threats to validity. |
-| [`docs/FEASIBILITY_PLAN.md`](docs/FEASIBILITY_PLAN.md) | Stage P1 through Stage P4 execution plan linking spikes to `EXP-001` through `EXP-016`. |
-| [`docs/REFERENCES.md`](docs/REFERENCES.md) | Tier A normative specifications and Tier B binary translation literature under clean-room rules. |
-| [`docs/STAGE_P4_GATE_REVIEW.md`](docs/STAGE_P4_GATE_REVIEW.md) | Formal Stage P4 gate trigger audit, Charter readiness status, and Prototype Phases 1A through 1C roadmap. |
-| [`docs/experiments/INDEX.md`](docs/experiments/INDEX.md) | Formal ledger of all sixteen Stage P1 and Stage P2 experiment reports. |
-| [`docs/adr/INDEX.md`](docs/adr/INDEX.md) | Formal ledger of Stage P3 Architecture Decision Records (`ADR-001` through `ADR-006`). |
-| [`docs/templates/EXPERIMENT_TEMPLATE.md`](docs/templates/EXPERIMENT_TEMPLATE.md) | Mandatory report structure for all Stage P1 and Stage P2 experiments. |
-| [`docs/templates/ADR_TEMPLATE.md`](docs/templates/ADR_TEMPLATE.md) | Mandatory objective evaluation structure for Stage P3 Architecture Decision Records. |
-| [`feasibility/p1-host/`](feasibility/p1-host/) | Stage P1 host platform and XNU spike harnesses (`EXP-001` through `EXP-006`, `EXP-012` through `EXP-014`). |
-| [`feasibility/p2-workload/`](feasibility/p2-workload/) | Stage P2 workload, Wine, Mach-O, and graphics audit harnesses (`EXP-007` through `EXP-011`, `EXP-015`, `EXP-016`). |
-
-## Sibling Repositories
-
-OpenRosetta lives inside `gmac-workspace` alongside its sibling repositories:
-
-- `../gmac`: Native macOS application, bottle manager, and runtime packaging.
-- `../winecx`: Patched Wine and CrossOver source tree providing the native `arm64` host and `arm64ec`/`wow64` interfaces.
-- `../dxmt`: Metal-based Direct3D 11/10 implementation and `gmacmetal` Direct3D 12 bridge.
+| [`core/`](core/) | Clean-room `x86`/`x86_64` decoder, arena SSA IR, Tier-0 interpreter, Tier-1 `MAP_JIT` compiler, Tier-2 `.oroa` AOT compiler, and `16 KiB` SMC guard. |
+| [`personality-macos/`](personality-macos/) | `x86_64` Mach-O loader, Darwin syscall marshal, `libclang`-generated SDK thunk bridge, C++ unwind bridge, `.app` wrapper, and macOS runtime. |
+| [`personality-wine/`](personality-wine/) | `xtajit64.dll`, `xtajit.dll`, and native `arm64` Wine bridge (`openrosetta_wine`) for Windows PE32+ and WoW64 PE32 guests. |
+| [`tools/`](tools/) | CLI host runner/wrapper ([`tools/openrosetta_cli.cpp`](tools/openrosetta_cli.cpp)), offline `libclang` thunk generator, clean-room checker, and runtime packagers. |
+| [`tests/`](tests/) | Differential ISA/golden oracle suites, M4 Pro TSO litmus tests, Hardened Runtime SMC/MT tests, Personality A CLI/Metal/.app suites, and Personality B DX11/DX12/Vulkan/WoW64 tests. |
+| [`benchmarks/`](benchmarks/) | Paired `N >= 30` CPU, DX11, and DX12 benchmark harnesses and immutable pre-macOS 28 baselines under `benchmarks/baselines/macos-27.2.1-m4pro/`. |
+| [`docs/`](docs/) | Charter ([`RESEARCH_CHARTER.md`](docs/RESEARCH_CHARTER.md)), ADRs ([`docs/adr/INDEX.md`](docs/adr/INDEX.md)), experiment archive ([`docs/experiments/INDEX.md`](docs/experiments/INDEX.md)), [`STAGE_P5_GRADUATION_REVIEW.md`](docs/STAGE_P5_GRADUATION_REVIEW.md), and [`PHASE_3_PLAN.md`](docs/PHASE_3_PLAN.md). |
+| [`AGENTS.md`](AGENTS.md) | Engineering governance, clean-room boundary, workspace rules, and writing register. |

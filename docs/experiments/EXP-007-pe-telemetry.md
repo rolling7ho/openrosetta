@@ -187,7 +187,7 @@ Re-executed read-only via `feasibility/p2-workload/exp007_pe_telemetry.py` acros
 
 Executed in Phase 2D using `tools/run_pe_progression.py` (disposable `/tmp/openrosetta-pe-progression-*` prefix torn down via `wineserver -k`), `benchmarks/run_d3d12_bench.py`, `test_personality_wine_pe32_wow64`, and `tools/package_gmac_runtime.py`:
 
-### 10.1 Disposable `/tmp` Commercial PE Progression (`feasibility/p2-workload/data/exp007_phase2d_progression.json`)
+### 10.1 Disposable `/tmp` Commercial PE Progression (`benchmarks/baselines/macos-27.2.1-m4pro/phase2d_pe_progression.json`)
 
 | Stage | Target | Result | Return Code | Time (ms) | Observed Telemetry |
 |---|---|---|---:|---:|---|

@@ -3,7 +3,7 @@
 - **Document Role:** Formal graduation audit transitioning OpenRosetta from a dual-personality research prototype (`Stage P4 GO`, Phases 1A through 2E) into an engineering project under [`docs/RESEARCH_CHARTER.md`](RESEARCH_CHARTER.md) Section 5 before macOS 28 removes general-purpose Rosetta 2.
 - **Date:** `2026-12-14`
 - **Host Platform:** `macOS 27.2.1` (`Build 26B131`, `Darwin 27.2.0`), `Apple M4 Pro` (`Mac16,8`), System Integrity Protection (SIP) enabled, zero kernel extensions, zero private entitlements.
-- **Governed By:** [`docs/RESEARCH_CHARTER.md`](RESEARCH_CHARTER.md), [`docs/METHODOLOGY.md`](METHODOLOGY.md), [`docs/adr/INDEX.md`](adr/INDEX.md), [`docs/PHASE_2_PLAN.md`](PHASE_2_PLAN.md).
+- **Governed By:** [`docs/RESEARCH_CHARTER.md`](RESEARCH_CHARTER.md), [`docs/adr/INDEX.md`](adr/INDEX.md), [`docs/PHASE_3_PLAN.md`](PHASE_3_PLAN.md).
 
 ---
 
@@ -41,7 +41,7 @@ All five graduation gates defined in [`docs/RESEARCH_CHARTER.md`](RESEARCH_CHART
 
 | Experiment | Stage P2 Status | Stage P4 Residual Item | Final Prototype Closure Evidence |
 |---|---|---|---|
-| `EXP-007` | `Inconclusive` (15 PEs, `2.37M` insns) | Re-scan Steam/commercial bottles and validate end-to-end Win64/WoW64 execution | Scanned `12,551,272` commercial PE instructions (`EXP-007` Section 9.2); drove `vulkandriverquery64.exe` (`rc = 0` over `KosmicKrisp` Vulkan 1.4.363 in Phase 1D) and executed Phase 2D progression Stages 1–4 (`test_personality_wine_d3d12`, `test_personality_wine_pe32_wow64`, `exp007_phase2d_progression.json`). |
+| `EXP-007` | `Inconclusive` (15 PEs, `2.37M` insns) | Re-scan Steam/commercial bottles and validate end-to-end Win64/WoW64 execution | Scanned `12,551,272` commercial PE instructions (`EXP-007` Section 9.2); drove `vulkandriverquery64.exe` (`rc = 0` over `KosmicKrisp` Vulkan 1.4.363 in Phase 1D) and executed Phase 2D progression Stages 1 through 4 (`test_personality_wine_d3d12`, `test_personality_wine_pe32_wow64`, `benchmarks/baselines/macos-27.2.1-m4pro/phase2d_pe_progression.json`). |
 | `EXP-008` | `Blocked` (missing `llvm-mingw` & `winecx` bring-up) | Provision `llvm-mingw` and bring up `xtajit64.dll`/`xtajit.dll` in `worktrees/winecx-openrosetta` | Provisioned `toolchains/llvm-mingw`; built `arm64ec` `xtajit64.dll` and `aarch64` `xtajit.dll` (`winegcc --wine-builtin`), `wow64.dll`, `wow64win.dll`, and `wine` without `free_pagezero` (`0` `x18` instructions). |
 | `EXP-009` | `Supported` | Implement all 5 WoW64 pointer boundary categories | Verified live 32-bit `i386` PE32 console + Metal `G32_BASE` Path A/B execution (`test_personality_wine_pe32_wow64`). |
 | `EXP-010` | `Blocked` (missing `arm64` LLVM 15 & DX12 `gmacmetal`) | Build native `arm64` `KosmicKrisp` and `arm64ec` `gmacmetal` DX11/DX12 | Built native `arm64` `KosmicKrisp` Vulkan 1.4 (`worktrees/kosmickrisp-arm64-install`), `arm64ec` `gmacmetal` DX11 (`108.4%` FPS parity), and `arm64ec` `gmacmetal` DX12 (`89.7%` FPS parity), packaged as `52` SHA-256 verified artifacts via `tools/package_gmac_runtime.py`. |

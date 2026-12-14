@@ -1,6 +1,6 @@
 # Experiment Index
 
-Formal ledger of all OpenRosetta feasibility and prototype experiments. Completed experiment reports (including `Refuted`, `Inconclusive`, and `Blocked` outcomes) are retained permanently under `docs/experiments/` using [`docs/templates/EXPERIMENT_TEMPLATE.md`](../templates/EXPERIMENT_TEMPLATE.md).
+Formal ledger of all OpenRosetta feasibility and prototype experiments. Completed experiment reports (including `Refuted`, `Inconclusive`, and `Blocked` outcomes) are retained permanently under `docs/experiments/`.
 
 ## Stage P1 and Stage P2 Ledger
 

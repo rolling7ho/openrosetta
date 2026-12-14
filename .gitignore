@@ -3,12 +3,12 @@
 
 # Build outputs
 build/
+build-*/
 .build/
 target/
 *.dSYM/
 
-# Compiled spike binaries and intermediates
-feasibility/**/bin/
+# Compiled binaries and intermediates
 *.o
 *.so
 *.dylib
